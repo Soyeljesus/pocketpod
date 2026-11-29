@@ -244,7 +244,10 @@ function App() {
   const state = isYoutube ? youtube.state : system.state;
   const positionSec = isYoutube ? youtube.positionSec : system.positionSec;
   const palette = useArtworkPalette(state.artworkDataUrl);
-  const widgetPlaying = state.status === "playing";
+  // Mientras carga la siguiente canción se sigue contando como "sonando": si
+  // Android cree que está en pausa, apaga el servicio y congela la app con la
+  // pantalla apagada antes de que empiece la siguiente.
+  const widgetPlaying = state.status === "playing" || (isYoutube && youtube.loading);
 
   // Widgets y reproductor de notificaciones. Android calcula el avance del
   // tiempo; aquí solo se avisa al cambiar de canción, al pausar, al saltar a

@@ -47,6 +47,31 @@ function loadCrossfade(): number {
 function isInterruption(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
+/**
+ * Con la pantalla apagada, Chromium aborta `play()` si todavía no sabe que la
+ * pista tiene audio ("video-only background media was paused to save power").
+ * Se reintenta en cuanto cargan los metadatos, que ya dicen que hay audio.
+ */
+async function playAudio(audio: HTMLAudioElement): Promise<void> {
+  try {
+    await audio.play();
+  } catch (err) {
+    if (!document.hidden || !isInterruption(err)) throw err;
+    if (audio.readyState < HTMLMediaElement.HAVE_METADATA) {
+      await new Promise((resolve) => {
+        audio.addEventListener("loadedmetadata", resolve, { once: true });
+        audio.addEventListener("error", resolve, { once: true });
+      });
+    }
+    await audio.play();
+  }
+}
+/**
+ * Volumen mínimo de la canción que entra en un crossfade. Con volumen 0 exacto,
+ * Chromium cierra la salida de audio y con la pantalla apagada no la vuelve a
+ * abrir: la canción avanza en silencio. Un 1 % no se oye y lo evita.
+ */
+const FADE_FLOOR = 0.01;
 const PLAYED_LIMIT = 60;
 
 /** Lo último que escuchaste, solo en este dispositivo. */
@@ -569,17 +594,17 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
         if (request !== requestRef.current) return;
 
         const audio = getAudio();
-        audio.volume = fade ? 0 : volumeRef.current;
+        audio.volume = volumeRef.current * (fade ? FADE_FLOOR : 1);
         audio.src = src;
         audio.load();
-        await audio.play();
+        await playAudio(audio);
 
         if (fade && request === requestRef.current) {
           const seconds = crossfadeRef.current;
           const started = Date.now();
           fadeTimerRef.current = window.setInterval(() => {
             const progress = Math.min(1, (Date.now() - started) / (seconds * 1000));
-            audio.volume = volumeRef.current * progress;
+            audio.volume = volumeRef.current * Math.max(FADE_FLOOR, progress);
             outgoing.volume = volumeRef.current * (1 - progress);
             if (progress >= 1) {
               stopFade();
@@ -635,7 +660,7 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
             { once: true },
           );
           audio.load();
-          return audio.play();
+          return playAudio(audio);
         })
         .catch(() => {});
     };

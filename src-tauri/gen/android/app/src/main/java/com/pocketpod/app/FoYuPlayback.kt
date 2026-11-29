@@ -245,7 +245,23 @@ class PlaybackService : Service() {
       }
     }
 
+    /**
+     * Al terminar una canción la vista web marca "pausa" un instante antes de
+     * empezar la siguiente. Si el servicio se detiene ahí, Android 12+ no deja
+     * volver a iniciarlo con la app en segundo plano y la música se queda en
+     * pausa. Por eso solo se detiene si sigue en pausa pasado este tiempo.
+     */
+    private const val PAUSE_GRACE_MS = 30_000L
+    private val handler = Handler(Looper.getMainLooper())
+    private val stopIfStillPaused = Runnable {
+      instance?.get()?.let {
+        ServiceCompat.stopForeground(it, ServiceCompat.STOP_FOREGROUND_DETACH)
+        it.stopSelf()
+      }
+    }
+
     fun start(context: Context) {
+      handler.removeCallbacks(stopIfStillPaused)
       try {
         ContextCompat.startForegroundService(context, Intent(context, PlaybackService::class.java))
       } catch (_: Exception) {
@@ -256,14 +272,13 @@ class PlaybackService : Service() {
     /** En pausa la notificación se puede descartar y el servicio se detiene. */
     fun pause(context: Context) {
       val notification = FoYuPlayback.buildNotification(context) ?: return
-      instance?.get()?.let {
-        ServiceCompat.stopForeground(it, ServiceCompat.STOP_FOREGROUND_DETACH)
-        it.stopSelf()
-      }
       notify(context, notification)
+      handler.removeCallbacks(stopIfStillPaused)
+      handler.postDelayed(stopIfStillPaused, PAUSE_GRACE_MS)
     }
 
     fun stop(context: Context) {
+      handler.removeCallbacks(stopIfStillPaused)
       instance?.get()?.let {
         ServiceCompat.stopForeground(it, ServiceCompat.STOP_FOREGROUND_REMOVE)
         it.stopSelf()

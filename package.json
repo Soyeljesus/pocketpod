@@ -1,12 +1,13 @@
 {
   "name": "pocketpod",
   "private": true,
-  "version": "0.5.5",
+  "version": "0.5.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "test": "node --test tests/",
     "tauri": "tauri"
   },
   "dependencies": {

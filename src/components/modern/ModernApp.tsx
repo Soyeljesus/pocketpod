@@ -8,6 +8,8 @@ import type { ArtworkPalette } from "../../hooks/useArtworkAccent";
 import { looksLikeLink } from "../../hooks/usePlaylists";
 import { IS_ANDROID } from "../../services/mediaBridge";
 import type { SearchSuggestions } from "../../services/youtubeMusic";
+import { sleepLabel } from "../../services/playerExtras";
+import type { SleepTimer } from "../../services/playerExtras";
 import type {
   DiscoverItem,
   DiscoverPage,
@@ -85,6 +87,86 @@ function LongPressRow({
   const handlers = useLongPress(onLong);
   return <div {...rest} {...handlers} />;
 }
+
+const SWIPE_PX = 80;
+
+/** Fila que se desliza: a la derecha va a la cola, a la izquierda suena después de esta. */
+function SwipeRow({
+  className,
+  children,
+  onLong,
+  onQueue,
+  onPlayNext,
+}: {
+  className: string;
+  children: ReactNode;
+  onLong: () => void;
+  onQueue: () => void;
+  onPlayNext: () => void;
+}) {
+  const longPress = useLongPress(onLong);
+  const [dx, setDx] = useState(0);
+  const drag = useRef<{ x: number; y: number; axis: "x" | "y" | null } | null>(null);
+  const swiped = useRef(false);
+
+  const end = () => {
+    if (drag.current?.axis === "x") {
+      swiped.current = true;
+      if (dx >= SWIPE_PX) onQueue();
+      else if (dx <= -SWIPE_PX) onPlayNext();
+    }
+    drag.current = null;
+    setDx(0);
+  };
+
+  return (
+    <div className={`m-swipe ${dx ? "dragging" : ""}`}>
+      {dx !== 0 && (
+        <span className={`m-swipe-hint ${dx > 0 ? "queue" : "next"} ${Math.abs(dx) >= SWIPE_PX ? "ready" : ""}`} aria-hidden>
+          <Icon name={dx > 0 ? "queue" : "playNext"} />
+          {dx > 0 ? "A la cola" : "Siguiente"}
+        </span>
+      )}
+      <div
+        className={className}
+        style={dx ? { transform: `translateX(${dx}px)` } : undefined}
+        {...longPress}
+        onTouchStart={(event) => {
+          const touch = event.touches[0];
+          swiped.current = false;
+          drag.current = { x: touch.clientX, y: touch.clientY, axis: null };
+        }}
+        onTouchMove={(event) => {
+          const state = drag.current;
+          if (!state) return;
+          const touch = event.touches[0];
+          const moveX = touch.clientX - state.x;
+          const moveY = touch.clientY - state.y;
+          if (!state.axis && Math.hypot(moveX, moveY) > 10) {
+            state.axis = Math.abs(moveX) > Math.abs(moveY) ? "x" : "y";
+          }
+          if (state.axis !== "x") return;
+          const next = Math.max(-120, Math.min(120, moveX));
+          if (Math.abs(next) >= SWIPE_PX && Math.abs(dx) < SWIPE_PX) navigator.vibrate?.(10);
+          setDx(next);
+        }}
+        onTouchEnd={end}
+        onTouchCancel={end}
+        onClickCapture={(event) => {
+          if (swiped.current) {
+            swiped.current = false;
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          longPress.onClickCapture(event);
+        }}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
 import {
   formatDuration,
   formatSize,
@@ -140,6 +222,124 @@ export interface ModernAppProps extends IpodDisplayProps {
   onOpenTarget: (target: DiscoverTarget) => void;
   onOpenGenres: () => void;
   onSaveRemote: (playlist: ImportedPlaylist, title: string) => void;
+  downloadBatch: { done: number; total: number } | null;
+  onDownloadMany: (tracks: YoutubeTrack[]) => void;
+  onCancelDownloads: () => void;
+  sleepTimer: SleepTimer | null;
+  onSetSleepTimer: (timer: SleepTimer | null) => void;
+}
+
+/**
+ * Descarga todas las canciones de una lista. Mientras baja muestra el avance;
+ * tocarlo otra vez cancela lo que falta. Si ya están todas, lo dice.
+ */
+function DownloadAllButton({ tracks, app }: { tracks: YoutubeTrack[]; app: ModernAppProps }) {
+  const saved = useMemo(
+    () => new Set(app.ytDownloads.map((item) => item.videoId)),
+    [app.ytDownloads],
+  );
+  const missing = tracks.filter((track) => !saved.has(track.videoId)).length;
+  const batch = app.downloadBatch;
+  const busy = batch !== null && missing > 0;
+
+  if (tracks.length === 0) return null;
+  if (missing === 0) {
+    return (
+      <span className="m-icon-btn filled accent" role="img" aria-label="Todas descargadas" title="Todas descargadas">
+        <Icon name="check" />
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className={`m-icon-btn filled m-download-all ${busy ? "busy" : ""}`}
+      onClick={() => (busy ? app.onCancelDownloads() : app.onDownloadMany(tracks))}
+      aria-label={
+        busy
+          ? `Descargando ${batch.done} de ${batch.total}. Toca para cancelar`
+          : `Descargar ${missing === 1 ? "1 canción" : `las ${missing} canciones`}`
+      }
+      title={busy ? "Cancelar descargas" : "Descargar todas"}
+    >
+      {busy ? (
+        <span className="m-download-progress">
+          {batch.done}/{batch.total}
+        </span>
+      ) : (
+        <Icon name="download" />
+      )}
+    </button>
+  );
+}
+
+const SLEEP_OPTIONS: Array<[string, SleepTimer | ((now: number) => SleepTimer)]> = [
+  ["Al terminar esta canción", { kind: "tracks", remaining: 1 }],
+  ["En 3 canciones", { kind: "tracks", remaining: 3 }],
+  ...[15, 30, 45, 60].map(
+    (minutes): [string, (now: number) => SleepTimer] => [
+      `En ${minutes} minutos`,
+      (now) => ({ kind: "minutes", minutes, endsAt: now + minutes * 60_000 }),
+    ],
+  ),
+];
+
+/** Temporizador para dormir: pausa al final, bajando el volumen poco a poco. */
+function SleepSheet({ app, onClose }: { app: ModernAppProps; onClose: () => void }) {
+  const choose = (option: SleepTimer | ((now: number) => SleepTimer) | null) => {
+    app.onSetSleepTimer(typeof option === "function" ? option(Date.now()) : option);
+    onClose();
+  };
+  return (
+    <div className="sheet-backdrop" onClick={onClose}>
+      <section
+        className="sheet m-track-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Temporizador para dormir"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="sheet-header">
+          <div>
+            <strong>Temporizador para dormir</strong>
+            <small>
+              {app.sleepTimer
+                ? `Se detiene: ${sleepLabel(app.sleepTimer, Date.now()).toLowerCase()}`
+                : "La música baja poco a poco y se pausa"}
+            </small>
+          </div>
+          <button type="button" onClick={onClose}>
+            Cerrar
+          </button>
+        </header>
+        <div className="sheet-list m-option-list">
+          {SLEEP_OPTIONS.map(([label, option]) => (
+            <button type="button" key={label} onClick={() => choose(option)}>
+              <Icon name="moon" />
+              <span>{label}</span>
+            </button>
+          ))}
+          {app.sleepTimer && (
+            <button type="button" onClick={() => choose(null)}>
+              <Icon name="close" />
+              <span>Desactivar</span>
+            </button>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/** Lo que falta del temporizador, actualizado cada 15 s. */
+function useSleepLabel(timer: SleepTimer | null): string {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (timer?.kind !== "minutes") return;
+    const id = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(id);
+  }, [timer]);
+  return sleepLabel(timer, Math.max(now, Date.now()));
 }
 
 const SHUFFLE_LABELS: Record<ShuffleMode, string> = {
@@ -187,6 +387,7 @@ function CollectionActions({
       >
         <Icon name="sparkle" />
       </button>
+      <DownloadAllButton tracks={tracks} app={app} />
       {children}
     </div>
   );
@@ -287,6 +488,8 @@ interface TrackListProps {
   onPlay: (track: YoutubeTrack, queue?: YoutubeTrack[]) => void;
   onToggleLike: (track: YoutubeTrack) => void;
   onMore: (track: YoutubeTrack) => void;
+  onAddToQueue: (track: YoutubeTrack) => void;
+  onPlayNext: (track: YoutubeTrack) => void;
 }
 
 const TrackList = memo(function TrackList({
@@ -301,6 +504,8 @@ const TrackList = memo(function TrackList({
   onPlay,
   onToggleLike,
   onMore,
+  onAddToQueue,
+  onPlayNext,
 }: TrackListProps) {
   const [limit, setLimit] = useState(PAGE_SIZE);
 
@@ -321,10 +526,12 @@ const TrackList = memo(function TrackList({
         ].filter(Boolean);
 
         return (
-          <LongPressRow
+          <SwipeRow
             key={track.videoId}
             className={`m-track ${current ? "current" : ""}`}
             onLong={() => onMore(track)}
+            onQueue={() => onAddToQueue(track)}
+            onPlayNext={() => onPlayNext(track)}
           >
             <button
               type="button"
@@ -373,7 +580,7 @@ const TrackList = memo(function TrackList({
                 <Icon name="more" />
               </button>
             )}
-          </LongPressRow>
+          </SwipeRow>
         );
       })}
       {tracks.length > limit && (
@@ -399,6 +606,8 @@ type SharedListProps = Pick<
   | "onPlay"
   | "onToggleLike"
   | "onMore"
+  | "onAddToQueue"
+  | "onPlayNext"
 >;
 
 interface ScreenProps {
@@ -1339,6 +1548,7 @@ function PlaylistScreen({
         >
           <Icon name="sparkle" />
         </button>
+        <DownloadAllButton tracks={playlist.tracks} app={app} />
         {playlist.sourceLink && (
           <button
             type="button"
@@ -1514,6 +1724,8 @@ function FullPlayer({
 }: ScreenProps & { onClose: () => void }) {
   const { state, ytCurrent } = app;
   const [queueOpen, setQueueOpen] = useState(false);
+  const [sleepOpen, setSleepOpen] = useState(false);
+  const sleepText = useSleepLabel(app.sleepTimer);
   const isYoutube = app.source === "youtube" && ytCurrent !== null;
   const playing = state.status === "playing";
   const liked =
@@ -1648,6 +1860,19 @@ function FullPlayer({
             </button>
             <button
               type="button"
+              className={app.sleepTimer ? "active m-sleep-btn" : "m-sleep-btn"}
+              onClick={() => setSleepOpen(true)}
+              aria-label={
+                app.sleepTimer
+                  ? `Temporizador para dormir: ${sleepText}. Toca para cambiarlo`
+                  : "Temporizador para dormir"
+              }
+            >
+              <Icon name="moon" />
+              {app.sleepTimer && <small>{sleepText}</small>}
+            </button>
+            <button
+              type="button"
               onClick={() => setQueueOpen(true)}
               aria-label="Ver cola"
             >
@@ -1656,6 +1881,8 @@ function FullPlayer({
           </div>
         )}
       </section>
+
+      {sleepOpen && <SleepSheet app={app} onClose={() => setSleepOpen(false)} />}
 
       {queueOpen && (
         <div className="sheet-backdrop" onClick={() => setQueueOpen(false)}>
@@ -1825,7 +2052,7 @@ function useSwipeBack(enabled: boolean, onBack: () => void) {
     target instanceof Element &&
     Boolean(
       target.closest(
-        ".m-shelf, .m-picks, .m-chips, .m-chips-scroll, input, .track-progress, .m-volume",
+        ".m-shelf, .m-picks, .m-chips, .m-chips-scroll, .m-swipe, input, .track-progress, .m-volume",
       ),
     );
 
@@ -2176,6 +2403,8 @@ export function ModernApp(props: ModernAppProps) {
     onPlay,
     onToggleLike,
     onMore,
+    onAddToQueue: props.onAddToQueue,
+    onPlayNext: props.onPlayNext,
   };
 
   let screen: IpodView =

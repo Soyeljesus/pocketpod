@@ -340,4 +340,15 @@ class MediaSessionPlugin(private val activity: Activity) : Plugin(activity) {
     activity.moveTaskToBack(true)
     invoke.resolve()
   }
+
+  /**
+   * Si la red actual no cobra por datos (Wi-Fi normal). La vista web no lo
+   * sabe: informa el tipo de red como "unknown". Sin red, cuenta como medida.
+   */
+  @Command
+  fun isNetworkUnmetered(invoke: Invoke) {
+    val manager = activity.getSystemService(android.net.ConnectivityManager::class.java)
+    val connected = manager?.activeNetwork != null
+    invoke.resolve(JSObject().put("unmetered", connected && manager?.isActiveNetworkMetered == false))
+  }
 }

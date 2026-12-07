@@ -198,6 +198,19 @@ pub fn leave_app(handle: State<'_, AndroidMediaHandle>) -> Result<(), String> {
     backend::leave_app(&handle)
 }
 
+/// Si la red actual es Wi-Fi sin límite (Android). En PC se responde desde la app.
+#[cfg(target_os = "android")]
+#[tauri::command(async)]
+pub fn network_unmetered(handle: State<'_, AndroidMediaHandle>) -> Result<bool, String> {
+    backend::network_unmetered(&handle)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command(async)]
+pub fn network_unmetered() -> bool {
+    true
+}
+
 #[cfg(target_os = "android")]
 #[tauri::command(async)]
 pub fn google_sign_in(

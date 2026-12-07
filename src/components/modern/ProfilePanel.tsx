@@ -6,6 +6,8 @@ import type { UseProfileResult } from "../../hooks/useProfile";
 import type { ThemePreference } from "../../hooks/useAppearance";
 import type { UseUpdateCheckResult } from "../../hooks/useUpdateCheck";
 import { Icon } from "./icons";
+import { AUTO_DOWNLOAD_LIMITS_MB } from "../../hooks/useAutoDownload";
+import type { AutoDownloadSettings } from "../../hooks/useAutoDownload";
 
 export interface ProfileSettings {
   profile: UseProfileResult;
@@ -15,9 +17,19 @@ export interface ProfileSettings {
   updates: UseUpdateCheckResult;
   crossfade: number;
   onCrossfadeChange: (seconds: number) => void;
+  autoDownload: {
+    settings: AutoDownloadSettings;
+    setSettings: (settings: AutoDownloadSettings) => void;
+    usedMb: number;
+    onWifi: boolean;
+  };
 }
 
 const CROSSFADES = [0, 3, 6, 9, 12];
+
+function formatMb(mb: number): string {
+  return mb >= 1000 ? `${mb / 1000} GB` : `${mb} MB`;
+}
 
 export function Avatar({
   photo,
@@ -288,6 +300,41 @@ export function ProfilePanel({
               {seconds === 0 ? "No" : `${seconds} s`}
             </button>
           ))}
+        </div>
+        <h3>Descargar solo con Wi-Fi</h3>
+        <p className="m-hint">
+          Baja tus Me gusta y lo que más escuchas para oírlo sin internet, hasta el
+          espacio que elijas. Nunca usa datos móviles.
+          {settings.autoDownload.settings.enabled &&
+            ` Usado: ${formatMb(settings.autoDownload.usedMb)}${
+              settings.autoDownload.onWifi ? "" : " · esperando Wi-Fi"
+            }.`}
+        </p>
+        <div
+          className="m-segmented m-segmented-5"
+          role="radiogroup"
+          aria-label="Espacio para descargas automáticas"
+        >
+          {[0, ...AUTO_DOWNLOAD_LIMITS_MB].map((mb) => {
+            const { settings: auto, setSettings } = settings.autoDownload;
+            const active = mb === 0 ? !auto.enabled : auto.enabled && auto.limitMb === mb;
+            return (
+              <button
+                type="button"
+                role="radio"
+                key={mb}
+                aria-checked={active}
+                className={active ? "active" : ""}
+                onClick={() =>
+                  setSettings(
+                    mb === 0 ? { ...auto, enabled: false } : { enabled: true, limitMb: mb },
+                  )
+                }
+              >
+                {mb === 0 ? "No" : formatMb(mb)}
+              </button>
+            );
+          })}
         </div>
         <button type="button" className="m-settings-row" onClick={onToggleDesign}>
           <Icon name="swap" />

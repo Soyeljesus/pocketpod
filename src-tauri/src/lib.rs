@@ -66,6 +66,7 @@ pub fn run() {
             commands::widget_update,
             commands::save_text_file,
             commands::leave_app,
+            commands::network_unmetered,
             commands::google_sign_in,
             commands::google_clear_credential,
             commands::youtube_library_fetch,

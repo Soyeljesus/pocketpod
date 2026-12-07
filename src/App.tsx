@@ -6,6 +6,7 @@ import { looksLikeLink, usePlaylists } from "./hooks/usePlaylists";
 import { useArtworkPalette } from "./hooks/useArtworkAccent";
 import { useCloudSync } from "./hooks/useCloudSync";
 import { useYoutubeMusic } from "./hooks/useYoutubeMusic";
+import { useAutoDownload } from "./hooks/useAutoDownload";
 import type { LibrarySnapshot } from "./services/librarySync";
 import { AccountSheet } from "./components/AccountSheet";
 import { AddToPlaylistSheet } from "./components/AddToPlaylistSheet";
@@ -143,6 +144,12 @@ function useIpodScale(): number {
 function App() {
   const system = useMediaSession();
   const youtube = useYoutubeMusic();
+  const autoDownload = useAutoDownload({
+    likes: youtube.likes,
+    downloads: youtube.downloads,
+    downloadsLoaded: youtube.downloadsLoaded,
+    downloadMany: youtube.downloadMany,
+  });
   const playlistStore = usePlaylists();
 
   // El diseño no se persiste: la app siempre arranca con el moderno.
@@ -666,6 +673,7 @@ function App() {
               updates,
               crossfade: youtube.crossfade,
               onCrossfadeChange: youtube.setCrossfade,
+              autoDownload,
             }}
             theme={appearance.theme}
             onOpenSettings={() => goTo("settings")}
@@ -682,6 +690,23 @@ function App() {
               playlistStore.saveImported(playlist, title);
               notify(`«${title}» se guardó en tu biblioteca`);
             }}
+            downloadBatch={youtube.downloadBatch}
+            onDownloadMany={(tracks) => {
+              const missing = tracks.filter(
+                (track) => !youtube.downloads.some((item) => item.videoId === track.videoId),
+              ).length;
+              youtube.downloadMany(tracks);
+              if (missing > 0) {
+                notify(
+                  missing === 1
+                    ? "Descargando 1 canción"
+                    : `Descargando ${missing} canciones`,
+                );
+              }
+            }}
+            onCancelDownloads={youtube.cancelDownloads}
+            sleepTimer={youtube.sleepTimer}
+            onSetSleepTimer={youtube.setSleepTimer}
           />
         ) : (
           <IpodShell theme="classic-white">

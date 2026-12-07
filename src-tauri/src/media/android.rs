@@ -142,6 +142,15 @@ pub fn install_update(handle: &AndroidMediaHandle, version: String) -> Result<St
         .map(|result| result.status)
 }
 
+#[derive(serde::Deserialize)]
+struct NetworkResult {
+    unmetered: bool,
+}
+
+pub fn network_unmetered(handle: &AndroidMediaHandle) -> Result<bool, String> {
+    call::<NetworkResult>(handle, "isNetworkUnmetered", ()).map(|result| result.unmetered)
+}
+
 pub fn leave_app(handle: &AndroidMediaHandle) -> Result<(), String> {
     call::<Option<serde_json::Value>>(handle, "moveToBackground", ()).map(|_| ())
 }

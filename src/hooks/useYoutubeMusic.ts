@@ -19,6 +19,15 @@ import {
   suggestYoutubeMusic,
 } from "../services/youtubeMusic";
 import type { SearchSuggestions } from "../services/youtubeMusic";
+import {
+  bumpPlayCount,
+  parsePlayCounts,
+  parseSession,
+  serializeSession,
+  sleepAfterTrack,
+  sleepVolumeFactor,
+} from "../services/playerExtras";
+import type { SleepTimer } from "../services/playerExtras";
 
 type PlaybackStatus = "playing" | "paused" | "stopped";
 
@@ -30,6 +39,28 @@ const SMART_SEEDS = 4;
 const VOLUME_KEY = "foyu.volume";
 const HISTORY_KEY = "foyu.history";
 const CROSSFADE_KEY = "foyu.crossfade";
+/** Canción, lista y minuto en que ibas, para seguir al volver a abrir. */
+export const SESSION_KEY = "foyu.session";
+/** Cuántas veces sonó cada canción (para las descargas automáticas). */
+export const PLAY_COUNTS_KEY = "foyu.playCounts";
+/** Cada cuánto se guarda el minuto en que vas. */
+const SESSION_SAVE_MS = 5000;
+
+function readStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Sin almacenamiento, el dato dura hasta cerrar la app.
+  }
+}
 /** Segundos sin avanzar antes de reanudar el audio. */
 const STALL_SECONDS = 8;
 const MAX_RECOVERIES = 3;
@@ -173,6 +204,7 @@ export interface UseYoutubeMusicResult {
   /** Lo último que sonó, más reciente primero. */
   played: YoutubeTrack[];
   downloads: OfflineTrack[];
+  downloadsLoaded: boolean;
   downloadingId: string | null;
   downloadError: string | null;
   shuffleMode: ShuffleMode;
@@ -203,7 +235,14 @@ export interface UseYoutubeMusicResult {
   addLikes: (tracks: YoutubeTrack[]) => void;
   replaceLikes: (tracks: YoutubeTrack[], updatedAt: number) => void;
   download: (track: YoutubeTrack) => void;
+  /** Descarga varias canciones, una tras otra. `keepGoing` puede detener la tanda. */
+  downloadMany: (tracks: YoutubeTrack[], keepGoing?: () => boolean | Promise<boolean>) => void;
+  /** Avance de la tanda de descargas en curso. */
+  downloadBatch: { done: number; total: number } | null;
+  cancelDownloads: () => void;
   removeDownload: (videoId: string) => void;
+  sleepTimer: SleepTimer | null;
+  setSleepTimer: (timer: SleepTimer | null) => void;
 }
 
 /**
@@ -264,6 +303,21 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
   const [downloads, setDownloads] = useState<OfflineTrack[]>([]);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  /** Ya se leyó la lista de descargas del disco (antes no se sabe qué falta). */
+  const [downloadsLoaded, setDownloadsLoaded] = useState(false);
+  const [downloadBatch, setDownloadBatch] = useState<{ done: number; total: number } | null>(
+    null,
+  );
+  const downloadQueueRef = useRef<Array<{ track: YoutubeTrack; keepGoing?: () => boolean | Promise<boolean> }>>(
+    [],
+  );
+  const downloadBusyRef = useRef(false);
+  const batchRef = useRef({ done: 0, total: 0 });
+  const [sleepTimer, setSleepState] = useState<SleepTimer | null>(null);
+  const sleepRef = useRef<SleepTimer | null>(null);
+  /** Minuto donde retomar la canción restaurada al darle play. */
+  const resumeRef = useRef<{ videoId: string; at: number } | null>(null);
+  const sessionSavedRef = useRef(0);
 
   const [volume, setVolumeState] = useState(() => {
     try {
@@ -285,6 +339,9 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
   const crossfadeNextRef = useRef(false);
   const fadeStartedRef = useRef(0);
   const recoverRef = useRef<(reason: "stall" | "error") => void>(() => {});
+  const saveSessionRef = useRef<() => void>(() => {});
+  /** Paso automático a la siguiente (fin de canción o crossfade); cuenta para el temporizador. */
+  const advanceRef = useRef<() => void>(() => {});
   const watchRef = useRef({ time: -1, since: 0, retries: 0 });
 
   const getAudio = useCallback((): HTMLAudioElement => {
@@ -299,15 +356,17 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
           if (isActive()) setStatus("playing");
         });
         audio.addEventListener("pause", () => {
-          if (isActive()) setStatus("paused");
+          if (!isActive()) return;
+          setStatus("paused");
+          saveSessionRef.current();
         });
         audio.addEventListener("ended", () => {
           if (!isActive()) return;
           if (repeatRef.current) {
             audio.currentTime = 0;
-            void audio.play().catch(() => nextRef.current());
+            void audio.play().catch(() => advanceRef.current());
           } else {
-            nextRef.current();
+            advanceRef.current();
           }
         });
         audio.addEventListener("loadedmetadata", () => {
@@ -343,6 +402,48 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     const active = players[activeRef.current];
     if (active) active.volume = volumeRef.current;
   }, [stopFade]);
+
+  const setSleepTimer = useCallback((timer: SleepTimer | null) => {
+    sleepRef.current = timer;
+    setSleepState(timer);
+    // Al cancelar a media bajada, el volumen vuelve a la normalidad.
+    const active = playersRef.current[activeRef.current];
+    if (!timer && active && fadeTimerRef.current === null) active.volume = volumeRef.current;
+  }, []);
+
+  // Guarda la canción, la lista y el minuto para seguir al volver a abrir.
+  useEffect(() => {
+    saveSessionRef.current = () => {
+      const track = currentRef.current;
+      if (!track) return;
+      const audio = playersRef.current[activeRef.current];
+      const resume = resumeRef.current;
+      const position = audio?.currentSrc
+        ? audio.currentTime
+        : resume?.videoId === track.videoId
+          ? resume.at
+          : 0;
+      sessionSavedRef.current = Date.now();
+      writeStorage(
+        SESSION_KEY,
+        serializeSession({
+          track,
+          context: contextRef.current,
+          position,
+          shuffle: shuffleRef.current,
+        }),
+      );
+    };
+  });
+
+  // Al salir de la app (o apagar la pantalla) se guarda el minuto exacto.
+  useEffect(() => {
+    const save = () => {
+      if (document.hidden) saveSessionRef.current();
+    };
+    document.addEventListener("visibilitychange", save);
+    return () => document.removeEventListener("visibilitychange", save);
+  }, []);
 
   // Disponibilidad del puente local.
   useEffect(() => {
@@ -388,12 +489,33 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
         watch.since = 0;
       }
 
+      if (Date.now() - sessionSavedRef.current > SESSION_SAVE_MS) saveSessionRef.current();
+
+      // Temporizador para dormir: baja el volumen al final y pausa.
+      const sleep = sleepRef.current;
+      if (sleep?.kind === "minutes") {
+        const factor = sleepVolumeFactor(sleep, Date.now());
+        if (factor <= 0) {
+          setSleepTimer(null);
+          silenceOther();
+          audio.pause();
+          audio.volume = volumeRef.current;
+          return;
+        }
+        if (factor < 1 && fadeTimerRef.current === null) {
+          // Nunca 0 exacto mientras suena: Chromium cerraría la salida de audio.
+          audio.volume = volumeRef.current * Math.max(FADE_FLOOR, factor);
+        }
+      }
+
       // Crossfade: la siguiente canción empieza mientras esta se apaga.
+      // Si el temporizador para al terminar esta canción, no hay siguiente.
       const fade = crossfadeRef.current;
       const length = audio.duration;
       if (
         fade > 0 &&
         !repeatRef.current &&
+        !(sleep?.kind === "tracks" && sleep.remaining <= 1) &&
         Number.isFinite(length) &&
         length > fade + 10 &&
         length - time <= fade &&
@@ -401,12 +523,12 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
       ) {
         fadeStartedRef.current = requestRef.current;
         crossfadeNextRef.current = true;
-        nextRef.current();
+        advanceRef.current();
         crossfadeNextRef.current = false;
       }
     }, 250);
     return () => window.clearInterval(id);
-  }, [status]);
+  }, [status, silenceOther, setSleepTimer]);
 
   // Descargas persistidas en disco por Rust: se cargan al arrancar y cada vez
   // que se descarga o se borra una canción.
@@ -415,6 +537,7 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
       const list = await listDownloads();
       downloadsRef.current = list;
       setDownloads(list);
+      setDownloadsLoaded(true);
     } catch {
       // Sin puente (o sin carpeta de datos) la sección queda vacía.
     }
@@ -563,7 +686,17 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
         }
         return next;
       });
-      setPosition(0);
+      // Una canción restaurada sigue en su minuto y no cuenta como otra escucha.
+      const resume = resumeRef.current;
+      resumeRef.current = null;
+      const resumeAt = resume?.videoId === track.videoId ? resume.at : 0;
+      if (resumeAt === 0) {
+        writeStorage(
+          PLAY_COUNTS_KEY,
+          JSON.stringify(bumpPlayCount(parsePlayCounts(readStorage(PLAY_COUNTS_KEY)), track)),
+        );
+      }
+      setPosition(resumeAt);
       setDuration(track.durationSec || 0);
       setLoading(true);
       watchRef.current = { time: -1, since: 0, retries: 0 };
@@ -596,8 +729,18 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
         const audio = getAudio();
         audio.volume = volumeRef.current * (fade ? FADE_FLOOR : 1);
         audio.src = src;
+        if (resumeAt > 0) {
+          audio.addEventListener(
+            "loadedmetadata",
+            () => {
+              if (request === requestRef.current) audio.currentTime = resumeAt;
+            },
+            { once: true },
+          );
+        }
         audio.load();
         await playAudio(audio);
+        saveSessionRef.current();
 
         if (fade && request === requestRef.current) {
           const seconds = crossfadeRef.current;
@@ -762,7 +905,39 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
 
   useEffect(() => {
     nextRef.current = next;
-  }, [next]);
+    advanceRef.current = () => {
+      const step = sleepAfterTrack(sleepRef.current);
+      if (step.timer !== sleepRef.current) setSleepTimer(step.timer);
+      if (step.stop) {
+        // El temporizador terminó con esta canción: se queda en pausa.
+        silenceOther();
+        playersRef.current[activeRef.current]?.pause();
+        return;
+      }
+      next();
+    };
+  }, [next, setSleepTimer, silenceOther]);
+
+  // Al abrir la app: la última canción queda lista en su minuto, sin sonar.
+  useEffect(() => {
+    const session = parseSession(readStorage(SESSION_KEY));
+    if (!session || currentRef.current) return;
+    shuffleRef.current = session.shuffle;
+    setShuffleState(session.shuffle);
+    contextRef.current = session.context;
+    setQueue(session.context);
+    buildOrder(session.context, session.track);
+    currentRef.current = session.track;
+    setCurrent(session.track);
+    setPosition(session.position);
+    setDuration(session.track.durationSec || 0);
+    resumeRef.current = { videoId: session.track.videoId, at: session.position };
+    if (session.shuffle === "smart") {
+      sinceSmartRef.current = 1;
+      loadSmart();
+    }
+    refreshUpNext();
+  }, [buildOrder, loadSmart, refreshUpNext]);
 
   const previous = useCallback(() => {
     const audio = playersRef.current[activeRef.current];
@@ -931,8 +1106,10 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
       // Al pausar en medio de un crossfade, se quedan las dos pistas quietas.
       silenceOther();
       audio.pause();
+      // Si pausas tú, el temporizador para dormir ya no hace falta.
+      if (sleepRef.current) setSleepTimer(null);
     }
-  }, [getAudio, playTrack, silenceOther, startTrack]);
+  }, [getAudio, playTrack, setSleepTimer, silenceOther, startTrack]);
 
   const pause = useCallback(() => {
     silenceOther();
@@ -972,24 +1149,79 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     [commitLikes],
   );
 
-  const download = useCallback(
-    (track: YoutubeTrack) => {
-      if (
-        downloadingId === track.videoId ||
-        downloadsRef.current.some((item) => item.videoId === track.videoId)
-      ) {
-        return;
+  /** Baja la cola de descargas de una en una; una que falle no detiene las demás. */
+  const runDownloads = useCallback(async () => {
+    if (downloadBusyRef.current) return;
+    downloadBusyRef.current = true;
+    let failed = 0;
+    let lastError = "";
+    try {
+      while (downloadQueueRef.current.length > 0) {
+        const [item, ...rest] = downloadQueueRef.current;
+        downloadQueueRef.current = rest;
+        if (item.keepGoing && !(await item.keepGoing())) continue;
+        if (downloadsRef.current.some((saved) => saved.videoId === item.track.videoId)) {
+          batchRef.current.done += 1;
+          setDownloadBatch({ ...batchRef.current });
+          continue;
+        }
+        setDownloadingId(item.track.videoId);
+        try {
+          await requestDownload(item.track);
+          await refreshDownloads();
+        } catch (err) {
+          // Las automáticas (con keepGoing) fallan en silencio: no las pediste tú.
+          if (!item.keepGoing) {
+            failed += 1;
+            lastError = describeError(err);
+          }
+        }
+        batchRef.current.done += 1;
+        setDownloadBatch({ ...batchRef.current });
       }
+    } finally {
+      downloadBusyRef.current = false;
+      setDownloadingId(null);
+      batchRef.current = { done: 0, total: 0 };
+      setDownloadBatch(null);
+      if (failed === 1) setDownloadError(lastError);
+      else if (failed > 1) setDownloadError(`No se pudieron descargar ${failed} canciones.`);
+    }
+  }, [refreshDownloads]);
 
+  const downloadMany = useCallback(
+    (tracks: YoutubeTrack[], keepGoing?: () => boolean | Promise<boolean>) => {
+      const known = new Set([
+        ...downloadsRef.current.map((item) => item.videoId),
+        ...downloadQueueRef.current.map((item) => item.track.videoId),
+      ]);
+      const fresh = tracks.filter((track) => {
+        if (known.has(track.videoId)) return false;
+        known.add(track.videoId);
+        return true;
+      });
+      if (fresh.length === 0) return;
       setDownloadError(null);
-      setDownloadingId(track.videoId);
-      requestDownload(track)
-        .then(() => refreshDownloads())
-        .catch((err) => setDownloadError(describeError(err)))
-        .finally(() => setDownloadingId(null));
+      downloadQueueRef.current = [
+        ...downloadQueueRef.current,
+        ...fresh.map((track) => ({ track, keepGoing })),
+      ];
+      batchRef.current.total += fresh.length;
+      setDownloadBatch({ ...batchRef.current });
+      void runDownloads();
     },
-    [downloadingId, refreshDownloads],
+    [runDownloads],
   );
+
+  const download = useCallback(
+    (track: YoutubeTrack) => downloadMany([track]),
+    [downloadMany],
+  );
+
+  /** Vacía lo pendiente; la canción que ya se está bajando termina. */
+  const cancelDownloads = useCallback(() => {
+    downloadQueueRef.current = [];
+  }, []);
 
   const removeDownload = useCallback(
     (videoId: string) => {
@@ -1030,7 +1262,14 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
   const seek = useCallback(
     (seconds: number) => {
       const audio = getAudio();
-      if (!currentRef.current || !Number.isFinite(seconds)) return;
+      const track = currentRef.current;
+      if (!track || !Number.isFinite(seconds)) return;
+      if (!audio.currentSrc) {
+        // Canción restaurada que aún no suena: se recuerda dónde empezar.
+        resumeRef.current = { videoId: track.videoId, at: Math.max(0, seconds) };
+        setPosition(Math.max(0, seconds));
+        return;
+      }
       audio.currentTime = Math.max(0, seconds);
       setPosition(audio.currentTime);
     },
@@ -1150,6 +1389,7 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     likesUpdatedAt,
     played,
     downloads,
+    downloadsLoaded,
     downloadingId,
     downloadError,
     shuffleMode,
@@ -1179,6 +1419,11 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     addLikes,
     replaceLikes: commitLikes,
     download,
+    downloadMany,
+    downloadBatch,
+    cancelDownloads,
     removeDownload,
+    sleepTimer,
+    setSleepTimer,
   };
 }

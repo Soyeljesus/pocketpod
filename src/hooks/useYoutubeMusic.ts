@@ -120,6 +120,8 @@ function loadPlayed(): YoutubeTrack[] {
 }
 const UP_NEXT_LIMIT = 60;
 const HISTORY_LIMIT = 100;
+/** Canciones anteriores que se ven en el carrusel del iPod. */
+const RECENT_LIMIT = 50;
 const SUGGEST_DELAY_MS = 180;
 const LIVE_SEARCH_DELAY_MS = 550;
 const EMPTY_SUGGESTIONS: SearchSuggestions = { queries: [], tracks: [] };
@@ -224,6 +226,12 @@ export interface UseYoutubeMusicResult {
   playPause: () => void;
   next: () => void;
   previous: () => void;
+  /** Últimas canciones que sonaron, la más reciente al final. */
+  recent: YoutubeTrack[];
+  /** Vuelve `steps` canciones atrás en el historial. */
+  playBack: (steps: number) => void;
+  /** Calcula más canciones de lo que viene (para el carrusel al llegar al final). */
+  showMoreUpNext: () => void;
   seek: (seconds: number) => void;
   volume: number;
   setVolume: (volume: number) => void;
@@ -285,6 +293,8 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
   const [current, setCurrent] = useState<YoutubeTrack | null>(null);
   const [queue, setQueue] = useState<YoutubeTrack[]>([]);
   const [upNext, setUpNext] = useState<QueueItem[]>([]);
+  const [recent, setRecent] = useState<YoutubeTrack[]>([]);
+  const upNextLimitRef = useRef(UP_NEXT_LIMIT);
   const [results, setResults] = useState<YoutubeTrack[]>([]);
   const [suggestions, setSuggestions] =
     useState<SearchSuggestions>(EMPTY_SUGGESTIONS);
@@ -567,7 +577,7 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     let pos = posRef.current;
     let steps = 0;
 
-    while (items.length < UP_NEXT_LIMIT && order.length > 0) {
+    while (items.length < upNextLimitRef.current && order.length > 0) {
       if (
         smart &&
         since >= SMART_EVERY &&
@@ -591,6 +601,7 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
       steps += 1;
     }
     setUpNext(items);
+    setRecent(historyRef.current.slice(-RECENT_LIMIT));
   }, []);
 
   const loadSmart = useCallback(() => {
@@ -968,6 +979,26 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     currentRef.current = null;
     void startTrack(order[pos]);
   }, [startTrack]);
+
+  const showMoreUpNext = useCallback(() => {
+    upNextLimitRef.current += UP_NEXT_LIMIT;
+    refreshUpNext();
+  }, [refreshUpNext]);
+
+  const playBack = useCallback(
+    (steps: number) => {
+      const history = historyRef.current;
+      const before = history[history.length - steps];
+      if (!before) return;
+      historyRef.current = history.slice(0, history.length - steps);
+      const index = orderRef.current.findIndex((item) => item.videoId === before.videoId);
+      if (index >= 0) posRef.current = index;
+      // Igual que `previous`: la actual no vuelve al historial.
+      currentRef.current = null;
+      void startTrack(before);
+    },
+    [startTrack],
+  );
 
   const setShuffleMode = useCallback(
     (mode: ShuffleMode) => {
@@ -1409,6 +1440,9 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     playPause,
     next,
     previous,
+    recent,
+    playBack,
+    showMoreUpNext,
     seek,
     volume,
     setVolume,

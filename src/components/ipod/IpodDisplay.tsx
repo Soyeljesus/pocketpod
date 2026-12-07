@@ -13,6 +13,9 @@ import { DesignToggle } from "../DesignToggle";
 import type { AppDesign } from "../DesignToggle";
 import { ConnectionStatus } from "./ConnectionStatus";
 import { TrackProgress } from "./TrackProgress";
+import { useLoadMore } from "../../hooks/useLoadMore";
+import { CoverFlow } from "./CoverFlow";
+import type { CoverFlowData } from "./CoverFlow";
 
 const COLLECTION_PAGE_SIZE = 100;
 
@@ -60,6 +63,8 @@ export interface IpodDisplayProps {
   onExportLibrary: () => void;
   onImportLibrary: () => void;
   onSeek: (seconds: number) => void;
+  /** Carrusel de portadas en Reproduciendo (solo YouTube). */
+  coverFlow?: CoverFlowData;
   onToggleDesign: () => void;
   onOpenSearch: () => void;
   onOpenNowPlaying: () => void;
@@ -678,6 +683,8 @@ function CollectionView({
   playlistId?: string;
 }) {
   const [limit, setLimit] = useState(COLLECTION_PAGE_SIZE);
+  const showMore = () => setLimit((value) => value + COLLECTION_PAGE_SIZE);
+  const moreRef = useLoadMore(showMore);
 
   return (
     <div className="ipod-menu ipod-collection">
@@ -720,9 +727,11 @@ function CollectionView({
 
       {tracks.length > limit && (
         <button
+          key={limit}
+          ref={moreRef}
           type="button"
           className="ipod-menu-row ipod-show-more"
-          onClick={() => setLimit((value) => value + COLLECTION_PAGE_SIZE)}
+          onClick={showMore}
         >
           Mostrar más ({tracks.length - limit})
         </button>
@@ -740,6 +749,7 @@ export function IpodDisplay({
   source,
   currentVideoId,
   ytCurrent,
+  coverFlow,
   ytQueue,
   ytResults,
   ytQuery,
@@ -955,6 +965,9 @@ export function IpodDisplay({
         )
       ) : (
         <div className="now-playing">
+          {source === "youtube" && ytCurrent && coverFlow ? (
+            <CoverFlowInfo current={ytCurrent} data={coverFlow} />
+          ) : (
           <div className="now-playing-main">
             <div className="ipod-artwork">
               {state.artworkDataUrl ? (
@@ -978,6 +991,7 @@ export function IpodDisplay({
               </div>
             </div>
           </div>
+          )}
 
           {source === "youtube" && ytCurrent && (
             <>
@@ -1034,6 +1048,31 @@ export function IpodDisplay({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** Portadas en fila con el nombre de la que está al centro. */
+function CoverFlowInfo({ current, data }: { current: YoutubeTrack; data: CoverFlowData }) {
+  const focus =
+    data.offset < 0
+      ? data.recent[data.recent.length + data.offset]
+      : data.offset > 0
+        ? data.upNext[data.offset - 1]
+        : current;
+  const track = focus ?? current;
+  return (
+    <div className="cover-flow-wrap">
+      <CoverFlow current={current} data={data} />
+      <div className="ipod-info centered">
+        <div className="ipod-title" title={track.title}>{track.title}</div>
+        <div className="ipod-artist" title={track.artist}>{track.artist}</div>
+        {data.offset !== 0 && (
+          <div className="ipod-album">
+            {data.offset < 0 ? "Anterior" : "Siguiente"} · centro para escuchar
+          </div>
+        )}
+      </div>
     </div>
   );
 }

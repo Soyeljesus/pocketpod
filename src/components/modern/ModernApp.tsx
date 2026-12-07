@@ -7,6 +7,7 @@ import { TrackProgress } from "../ipod/TrackProgress";
 import type { ArtworkPalette } from "../../hooks/useArtworkAccent";
 import { looksLikeLink } from "../../hooks/usePlaylists";
 import { IS_ANDROID } from "../../services/mediaBridge";
+import { useLoadMore } from "../../hooks/useLoadMore";
 import type { SearchSuggestions } from "../../services/youtubeMusic";
 import { sleepLabel } from "../../services/playerExtras";
 import type { SleepTimer } from "../../services/playerExtras";
@@ -508,6 +509,8 @@ const TrackList = memo(function TrackList({
   onPlayNext,
 }: TrackListProps) {
   const [limit, setLimit] = useState(PAGE_SIZE);
+  const showMore = () => setLimit((value) => value + PAGE_SIZE);
+  const moreRef = useLoadMore(showMore);
 
   if (tracks.length === 0) {
     return emptyText ? <p className="m-empty">{emptyText}</p> : null;
@@ -585,9 +588,11 @@ const TrackList = memo(function TrackList({
       })}
       {tracks.length > limit && (
         <button
+          key={limit}
+          ref={moreRef}
           type="button"
           className="m-more"
-          onClick={() => setLimit((value) => value + PAGE_SIZE)}
+          onClick={showMore}
         >
           Mostrar más ({tracks.length - limit})
         </button>

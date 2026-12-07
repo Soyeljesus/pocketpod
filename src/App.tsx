@@ -387,7 +387,54 @@ function App() {
     goTo(view === "menu" ? "nowPlaying" : "menu");
   };
 
+  // Carrusel del iPod: cuánto se giró la rueda desde la canción que suena.
+  const [coverOffset, setCoverOffsetState] = useState(0);
+  // Copia inmediata: un giro rápido manda varios pasos antes de volver a pintar.
+  const coverOffsetRef = useRef(0);
+  const setCoverOffset = (offset: number) => {
+    coverOffsetRef.current = offset;
+    setCoverOffsetState(offset);
+  };
+  const coverTimer = useRef<number | null>(null);
+  const coverUpNext = useMemo(
+    () => youtube.upNext.map((item) => item.track),
+    [youtube.upNext],
+  );
+  const currentVideoId = youtube.current?.videoId;
+  useEffect(() => {
+    setCoverOffset(0);
+  }, [currentVideoId]);
+  useEffect(
+    () => () => {
+      if (coverTimer.current !== null) window.clearTimeout(coverTimer.current);
+    },
+    [],
+  );
+
+  const rotateCovers = (step: 1 | -1) => {
+    if (view !== "nowPlaying" || !isYoutube || !youtube.current) return;
+    const offset = Math.max(
+      -youtube.recent.length,
+      Math.min(coverUpNext.length, coverOffsetRef.current + step),
+    );
+    setCoverOffset(offset);
+    // Cerca del final se calculan las que siguen, sin cargar toda la lista de golpe.
+    if (offset >= coverUpNext.length - 5) youtube.showMoreUpNext();
+    // Si no eliges nada, regresa a la que está sonando.
+    if (coverTimer.current !== null) window.clearTimeout(coverTimer.current);
+    coverTimer.current = window.setTimeout(() => setCoverOffset(0), 8000);
+  };
+
   const handleSelect = () => {
+    if (view === "nowPlaying" && coverOffset !== 0) {
+      if (coverOffset < 0) youtube.playBack(-coverOffset);
+      else {
+        const item = youtube.upNext[coverOffset - 1];
+        if (item) youtube.jumpTo(item);
+      }
+      setCoverOffset(0);
+      return;
+    }
     if (view === "menu") {
       openSearch();
     } else if (view === "search") {
@@ -601,6 +648,7 @@ function App() {
     onExportLibrary: () => void exportLibrary(),
     onImportLibrary: () => fileInput.current?.click(),
     onSeek: seek,
+    coverFlow: { recent: youtube.recent, upNext: coverUpNext, offset: coverOffset },
     onToggleDesign: toggleDesign,
     onOpenSearch: openSearch,
     onOpenNowPlaying: () => goTo("nowPlaying"),
@@ -718,6 +766,7 @@ function App() {
               onNext={skipNext}
               onPlayPause={playPause}
               onSelect={handleSelect}
+              onRotate={rotateCovers}
             />
           </IpodShell>
         )}

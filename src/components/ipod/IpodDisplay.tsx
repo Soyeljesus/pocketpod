@@ -1,3 +1,4 @@
+import type { RemoteList } from "../../services/youtubeMusic";
 import { useState } from "react";
 import type { FormEvent } from "react";
 import type { HistoryEntry, MediaState } from "../../types/media";
@@ -58,10 +59,10 @@ export interface IpodDisplayProps {
   playlistError: string | null;
   playlistNotice: string | null;
   libraryBusy: boolean;
-  cloudAvailable: boolean;
-  onOpenAccount: () => void;
   onExportLibrary: () => void;
   onImportLibrary: () => void;
+  /** Importa listas de la cuenta de Spotify o Apple Music; `true` si salió bien. */
+  onImportAccount: (lists: RemoteList[]) => Promise<boolean>;
   onSeek: (seconds: number) => void;
   /** Carrusel de portadas en Reproduciendo (solo YouTube). */
   coverFlow?: CoverFlowData;
@@ -229,8 +230,6 @@ function MenuView({
   ytDownloads,
   playlists,
   libraryBusy,
-  cloudAvailable,
-  onOpenAccount,
   onExportLibrary,
   onImportLibrary,
   onOpenSearch,
@@ -250,8 +249,6 @@ function MenuView({
   | "ytDownloads"
   | "playlists"
   | "libraryBusy"
-  | "cloudAvailable"
-  | "onOpenAccount"
   | "onExportLibrary"
   | "onImportLibrary"
   | "onOpenSearch"
@@ -280,17 +277,6 @@ function MenuView({
         </span>
       </button>
 
-      {cloudAvailable && (
-        <button type="button" className="ipod-menu-row" onClick={onOpenAccount}>
-          <span className="ipod-menu-icon" aria-hidden>
-            ◉
-          </span>
-          <span className="ipod-menu-text">
-            <span className="ipod-menu-title">Cuenta</span>
-            <span className="ipod-menu-artist">Sincronizar tu biblioteca</span>
-          </span>
-        </button>
-      )}
 
       <div className="ipod-menu-section">Biblioteca</div>
 
@@ -766,8 +752,6 @@ export function IpodDisplay({
   playlistError,
   playlistNotice,
   libraryBusy,
-  cloudAvailable,
-  onOpenAccount,
   onExportLibrary,
   onImportLibrary,
   onSeek,
@@ -851,8 +835,6 @@ export function IpodDisplay({
           ytDownloads={ytDownloads}
           playlists={playlists}
           libraryBusy={libraryBusy}
-          cloudAvailable={cloudAvailable}
-          onOpenAccount={onOpenAccount}
           onExportLibrary={onExportLibrary}
           onImportLibrary={onImportLibrary}
           onOpenSearch={onOpenSearch}

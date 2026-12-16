@@ -49,6 +49,8 @@ object FoYuWidgets {
     accent: String,
     positionMs: Long,
     durationMs: Long,
+    liked: Boolean = false,
+    shuffle: Boolean = false,
   ) {
     val app = context.applicationContext
     val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -60,6 +62,8 @@ object FoYuWidgets {
       .putBoolean("playing", playing)
       .putLong("position_ms", positionMs.coerceAtLeast(0))
       .putLong("duration_ms", durationMs.coerceAtLeast(0))
+      .putBoolean("liked", liked)
+      .putBoolean("shuffle", shuffle)
       .putLong("updated_at", SystemClock.elapsedRealtime())
       .putString("tint", if (COLOR.matches(tint)) tint else "#1d2f7b")
       .putString("accent", if (COLOR.matches(accent)) accent else "#b9c6ff")

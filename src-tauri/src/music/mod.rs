@@ -11,10 +11,10 @@
 //! tocar el frontend ni el contrato HTTP.
 
 pub mod discover;
+pub mod accounts;
 pub mod importers;
 pub mod innertube;
 pub mod library;
-pub mod youtube_account;
 pub mod server;
 
 use serde::{Deserialize, Serialize};

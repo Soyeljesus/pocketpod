@@ -52,9 +52,54 @@ pub struct InnerTube {
     page_visitor: RwLock<Option<(String, Instant)>>,
     hl: String,
     gl: String,
+    /// Cookies de la cuenta para importar su biblioteca (solo en ese cliente).
+    account: Option<String>,
 }
 
 impl InnerTube {
+    pub fn with_account(cookies: String) -> Result<Self, String> {
+        Ok(Self { account: Some(cookies), ..Self::new()? })
+    }
+
+    /// Playlists de la biblioteca de la cuenta: (id, nombre, portada, subtítulo).
+    /// "LM" es Me gusta.
+    pub async fn account_playlists(&self) -> Result<Vec<(String, String, Option<String>, Option<String>)>, String> {
+        let page = self
+            .browse(json!({
+                "context": { "client": self.music_client() },
+                "browseId": "FEmusic_liked_playlists",
+            }))
+            .await?;
+        let mut items = Vec::new();
+        collect_key(&page, "musicTwoRowItemRenderer", &mut items);
+        let mut lists = Vec::new();
+        for item in items {
+            let Some(id) = item
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+                .and_then(|b| b.strip_prefix("VL"))
+            else {
+                continue;
+            };
+            let runs = |path: &str| {
+                item.pointer(path).and_then(Value::as_array).map(|runs| {
+                    runs.iter().filter_map(|r| r.get("text")?.as_str()).collect::<String>()
+                })
+            };
+            let image = item
+                .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+                .and_then(Value::as_array)
+                .and_then(|t| t.last()?.get("url")?.as_str().map(str::to_string));
+            lists.push((
+                id.to_string(),
+                runs("/title/runs").unwrap_or_else(|| "Playlist".into()),
+                image,
+                runs("/subtitle/runs").filter(|s| !s.is_empty()),
+            ));
+        }
+        Ok(lists)
+    }
+
     pub fn new() -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .user_agent(DEFAULT_UA)
@@ -69,6 +114,7 @@ impl InnerTube {
             page_visitor: RwLock::new(None),
             hl: "es".to_string(),
             gl: "ES".to_string(),
+            account: None,
         })
     }
 
@@ -131,12 +177,22 @@ impl InnerTube {
     }
 
     async fn post_music(&self, endpoint: &str, body: Value) -> Result<Value, String> {
-        let response = self
+        let mut request = self
             .http
             .post(format!("{YOUTUBE_MUSIC}/youtubei/v1/{endpoint}?prettyPrint=false"))
             .header(CONTENT_TYPE, "application/json")
             .header(ORIGIN, YOUTUBE_MUSIC)
-            .header(REFERER, format!("{YOUTUBE_MUSIC}/"))
+            .header(REFERER, format!("{YOUTUBE_MUSIC}/"));
+        if let Some(cookies) = &self.account {
+            request = request
+                .header("Cookie", cookies)
+                .header("X-Goog-AuthUser", "0")
+                .header("X-Origin", YOUTUBE_MUSIC);
+            if let Some(hash) = sapisid_hash(cookies) {
+                request = request.header("Authorization", hash);
+            }
+        }
+        let response = request
             .json(&body)
             .send()
             .await
@@ -606,6 +662,38 @@ fn stream_expiry(url: &str) -> Instant {
 
 /// Extrae el id de un enlace de playlist o acepta el id pegado directamente.
 /// Nunca se visita el enlace: solo se usa el id contra la API de YouTube Music.
+/// Firma que YouTube pide a las peticiones con sesión: SHA-1 de
+/// "<segundos> <SAPISID> <origen>".
+fn sapisid_hash(cookies: &str) -> Option<String> {
+    let value = |name: &str| {
+        cookies.split(';').find_map(|part| part.trim().strip_prefix(name)?.strip_prefix('=').map(str::to_string))
+    };
+    let sapisid = value("SAPISID").or_else(|| value("__Secure-3PAPISID"))?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let digest = ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        format!("{now} {sapisid} {YOUTUBE_MUSIC}").as_bytes(),
+    );
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("SAPISIDHASH {now}_{hex}"))
+}
+
+fn collect_key<'a>(value: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k == key {
+                    out.push(v);
+                } else {
+                    collect_key(v, key, out);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_key(v, key, out)),
+        _ => {}
+    }
+}
+
 pub fn parse_playlist_id(input: &str) -> Result<String, String> {
     const INVALID: &str = "Pega el enlace de una playlist pública o no listada de YouTube Music";
 
@@ -717,7 +805,7 @@ pub(super) fn is_spoken_content(title: &str, artist: &str, album: &str) -> bool 
 
 /// Resultados de canciones: la relevancia de YouTube combinada con las
 /// reproducciones, para que lo más escuchado suba aunque se escriba poco.
-fn parse_search(value: &Value, limit: usize) -> Vec<Track> {
+pub(crate) fn parse_search(value: &Value, limit: usize) -> Vec<Track> {
     let mut renderers = Vec::new();
     collect_renderers(value, &mut renderers);
     let plays: std::collections::HashMap<String, f64> = renderers

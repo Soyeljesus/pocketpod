@@ -1,3 +1,5 @@
+import { registerAudio } from "../services/audioFx";
+import { cleanTitle, mainArtist, pickInstrumentals } from "../services/lyrics";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MediaState } from "../types/media";
 import type {
@@ -218,6 +220,8 @@ export interface UseYoutubeMusicResult {
   setQuery: (query: string) => void;
   search: (text?: string) => Promise<void>;
   playTrack: (track: YoutubeTrack, queue?: YoutubeTrack[]) => Promise<void>;
+  /** Suena la canción y la cola sigue con su radio: mismo artista y parecidas. */
+  playRadio: (track: YoutubeTrack) => void;
   playCollection: (list: YoutubeTrack[], mode: ShuffleMode) => void;
   addToQueue: (track: YoutubeTrack) => void;
   playNext: (track: YoutubeTrack) => void;
@@ -250,6 +254,9 @@ export interface UseYoutubeMusicResult {
   cancelDownloads: () => void;
   removeDownload: (videoId: string) => void;
   sleepTimer: SleepTimer | null;
+  /** Karaoke: suena la versión instrumental de YouTube de la canción, si existe. */
+  karaoke: KaraokeState;
+  toggleKaraoke: () => void;
   setSleepTimer: (timer: SleepTimer | null) => void;
 }
 
@@ -265,6 +272,37 @@ export interface UseYoutubeMusicResult {
  * una recomendación cada 3 canciones. Las recomendaciones se buscan siempre a
  * partir de la lista donde se activó, no de la última recomendación.
  */
+export interface KaraokeState {
+  mode: "off" | "searching" | "none" | "ready";
+}
+
+const KARAOKE_OFF: KaraokeState = { mode: "off" };
+
+const instrumentals = new Map<string, YoutubeTrack[]>();
+
+/** Instrumentales de YouTube que duran lo mismo, las oficiales primero. */
+async function findInstrumentals(track: YoutubeTrack): Promise<YoutubeTrack[]> {
+  if (!track.durationSec) return [];
+  let found = instrumentals.get(track.videoId);
+  if (!found) {
+    const query = `${cleanTitle(track.title)} ${mainArtist(track.artist)} instrumental`;
+    // El catálogo de canciones trae las instrumentales oficiales; los videos, las demás.
+    const [songs, videos] = await Promise.all([
+      searchYoutubeMusic(query, 10).catch(() => [] as YoutubeTrack[]),
+      searchYoutubeMusic(query, 15, "video"),
+    ]);
+    found = pickInstrumentals(track, [...songs, ...videos]);
+    instrumentals.set(track.videoId, found);
+  }
+  return found;
+}
+
+/** Lo que suena en lugar de una canción con el karaoke puesto. */
+interface KaraokeSource {
+  trackId: string;
+  url: () => Promise<string>;
+}
+
 export function useYoutubeMusic(): UseYoutubeMusicResult {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const requestRef = useRef(0);
@@ -324,6 +362,12 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
   const downloadBusyRef = useRef(false);
   const batchRef = useRef({ done: 0, total: 0 });
   const [sleepTimer, setSleepState] = useState<SleepTimer | null>(null);
+  const [karaoke, setKaraoke] = useState<KaraokeState>(KARAOKE_OFF);
+  const karaokeRef = useRef(false);
+  /** Pista sin voz que suena ahora en lugar de la canción, o null. */
+  const karaokeSourceRef = useRef<KaraokeSource | null>(null);
+  /** Segundo al que volver tras cambiar de pista; sigue valiendo si se cambia dos veces seguidas. */
+  const pendingSeekRef = useRef<number | null>(null);
   const sleepRef = useRef<SleepTimer | null>(null);
   /** Minuto donde retomar la canción restaurada al darle play. */
   const resumeRef = useRef<{ videoId: string; at: number } | null>(null);
@@ -358,6 +402,7 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     if (playersRef.current.length === 0) {
       playersRef.current = [0, 1].map(() => {
         const audio = new Audio();
+        registerAudio(audio);
         audio.preload = "auto";
         audio.volume = volumeRef.current;
         const isActive = () => playersRef.current[activeRef.current] === audio;
@@ -673,10 +718,88 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     posRef.current = inList ? 0 : -1;
   }, []);
 
+  /** URL normal de la canción: del disco si está descargada, si no de YouTube. */
+  const normalSource = useCallback(
+    (videoId: string) =>
+      downloadsRef.current.some((item) => item.videoId === videoId)
+        ? getOfflineStreamUrl(videoId)
+        : getStreamUrl(videoId),
+    [],
+  );
+
+  /** Cambia lo que suena (canción o su pista sin voz) sin moverse de segundo. */
+  const swapSource = useCallback((source: Promise<string>) => {
+    const audio = playersRef.current[activeRef.current];
+    if (!audio) return;
+    // Si la pista anterior aún cargaba, su `currentTime` vale 0: se usa el segundo pendiente.
+    pendingSeekRef.current = pendingSeekRef.current ?? (audio.currentTime || 0);
+    const wasPlaying = !audio.paused;
+    const request = requestRef.current;
+    void source
+      .then((src) => {
+        if (request !== requestRef.current) return;
+        audio.src = src;
+        audio.addEventListener(
+          "loadedmetadata",
+          () => {
+            if (pendingSeekRef.current !== null) audio.currentTime = pendingSeekRef.current;
+            pendingSeekRef.current = null;
+          },
+          { once: true },
+        );
+        audio.load();
+        if (wasPlaying) return playAudio(audio);
+      })
+      .catch(() => {});
+  }, []);
+
+  /**
+   * Prepara la pista sin voz de la canción que suena (la primera vez tarda unos
+   * minutos; mientras, sigue sonando normal) y la pone en cuanto está lista.
+   */
+  const ensureKaraoke = useCallback(
+    async (track: YoutubeTrack) => {
+      const still = () => karaokeRef.current && currentRef.current === track;
+      setKaraoke({ mode: "searching" });
+      const audio = playersRef.current[activeRef.current];
+      // Algunas canciones llegan sin duración: se usa la del audio para comparar.
+      const durationSec = track.durationSec || Math.round(audio?.duration || 0);
+      const [instrumental] = await findInstrumentals({ ...track, durationSec }).catch(
+        () => [] as YoutubeTrack[],
+      );
+      if (!still()) return;
+      if (!instrumental) {
+        setKaraoke({ mode: "none" });
+        return;
+      }
+      setKaraoke({ mode: "ready" });
+      if (karaokeSourceRef.current?.trackId === track.videoId) return;
+      karaokeSourceRef.current = { trackId: track.videoId, url: () => getStreamUrl(instrumental.videoId) };
+      swapSource(karaokeSourceRef.current.url());
+    },
+    [swapSource],
+  );
+
+  const toggleKaraoke = useCallback(() => {
+    const track = currentRef.current;
+    if (karaokeRef.current) {
+      karaokeRef.current = false;
+      setKaraoke(KARAOKE_OFF);
+      if (karaokeSourceRef.current && track) {
+        karaokeSourceRef.current = null;
+        swapSource(normalSource(track.videoId));
+      }
+      return;
+    }
+    karaokeRef.current = true;
+    if (track) void ensureKaraoke(track);
+  }, [ensureKaraoke, normalSource, swapSource]);
+
   /** Carga y reproduce una canción sin tocar la cola. */
   const startTrack = useCallback(
     async (track: YoutubeTrack) => {
       const request = ++requestRef.current;
+      pendingSeekRef.current = null;
       const previous = currentRef.current;
       if (previous && previous.videoId !== track.videoId) {
         historyRef.current = [...historyRef.current.slice(-(HISTORY_LIMIT - 1)), previous];
@@ -729,12 +852,8 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
       try {
         // Si la canción está descargada, se sirve desde el disco: así suena
         // igual sin conexión y no depende de que la URL de YouTube siga viva.
-        const offline = downloadsRef.current.some(
-          (item) => item.videoId === track.videoId,
-        );
-        const src = offline
-          ? await getOfflineStreamUrl(track.videoId)
-          : await getStreamUrl(track.videoId);
+        karaokeSourceRef.current = null;
+        const src = await normalSource(track.videoId);
         if (request !== requestRef.current) return;
 
         const audio = getAudio();
@@ -752,6 +871,7 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
         audio.load();
         await playAudio(audio);
         saveSessionRef.current();
+        if (karaokeRef.current && request === requestRef.current) void ensureKaraoke(track);
 
         if (fade && request === requestRef.current) {
           const seconds = crossfadeRef.current;
@@ -776,7 +896,7 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
         if (request === requestRef.current) setLoading(false);
       }
     },
-    [getAudio, refreshUpNext, silenceOther, stopFade],
+    [ensureKaraoke, getAudio, normalSource, refreshUpNext, silenceOther, stopFade],
   );
 
   // Reanuda la canción donde iba con una conexión nueva a YouTube.
@@ -799,9 +919,13 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
       const request = requestRef.current;
       const resumeAt = audio.currentTime || 0;
       const offline = downloadsRef.current.some((item) => item.videoId === track.videoId);
-      const source = offline
-        ? getOfflineStreamUrl(track.videoId)
-        : getStreamUrl(track.videoId).then((url) => `${url}&fresh=${Date.now()}`);
+      const karaokeSource = karaokeSourceRef.current;
+      const source =
+        karaokeSource?.trackId === track.videoId
+          ? karaokeSource.url()
+          : offline
+            ? getOfflineStreamUrl(track.videoId)
+            : getStreamUrl(track.videoId).then((url) => `${url}&fresh=${Date.now()}`);
       void source
         .then((src) => {
           if (request !== requestRef.current) return;
@@ -847,6 +971,23 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
       await startTrack(track);
     },
     [buildOrder, loadSmart, resetSmart, startTrack],
+  );
+
+  const playRadio = useCallback(
+    (track: YoutubeTrack) => {
+      const radio = fetchRadio(track.videoId, 50).catch(() => [] as YoutubeTrack[]);
+      void playTrack(track, [track]);
+      void radio.then((list) => {
+        // Si ya cambiaste de canción, la radio llegó tarde y no se toca la cola.
+        if (currentRef.current?.videoId !== track.videoId || list.length === 0) return;
+        const context = [track, ...list.filter((item) => item.videoId !== track.videoId)];
+        contextRef.current = context;
+        setQueue(context);
+        buildOrder(context, track);
+        refreshUpNext();
+      });
+    },
+    [buildOrder, playTrack, refreshUpNext],
   );
 
   /** Reproduce una lista entera con el modo indicado (normal, mezcla o inteligente). */
@@ -1432,6 +1573,7 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     setQuery,
     search,
     playTrack,
+    playRadio,
     playCollection,
     addToQueue,
     playNext,
@@ -1458,6 +1600,8 @@ export function useYoutubeMusic(): UseYoutubeMusicResult {
     cancelDownloads,
     removeDownload,
     sleepTimer,
+    karaoke,
+    toggleKaraoke,
     setSleepTimer,
   };
 }

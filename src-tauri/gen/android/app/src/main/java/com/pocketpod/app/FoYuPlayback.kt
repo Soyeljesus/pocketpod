@@ -47,6 +47,9 @@ object FoYuPlayback {
         override fun onRewind() { send("rewind") }
         override fun onStop() { send("pause") }
         override fun onSeekTo(pos: Long) { send("seek:${(pos / 1000).coerceAtLeast(0)}") }
+        override fun onCustomAction(action: String?, extras: android.os.Bundle?) {
+          if (action == "like" || action == "shuffle") send(action)
+        }
       }, Handler(Looper.getMainLooper()))
     }
     session = created
@@ -74,6 +77,8 @@ object FoYuPlayback {
     }
     val artist = prefs.getString("artist", "").orEmpty()
     val playing = prefs.getBoolean("playing", false)
+    val liked = prefs.getBoolean("liked", false)
+    val shuffle = prefs.getBoolean("shuffle", false)
     val duration = prefs.getLong("duration_ms", 0)
     val position = FoYuWidgets.positionNow(app)
     val art = FoYuWidgets.loadArt(app)
@@ -109,6 +114,21 @@ object FoYuPlayback {
           if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
           position,
           if (playing) 1f else 0f,
+        )
+        // Android 13+ dibuja estos dos botones junto a anterior/siguiente.
+        .addCustomAction(
+          PlaybackStateCompat.CustomAction.Builder(
+            "like",
+            app.getString(if (liked) R.string.media_unlike else R.string.media_like),
+            if (liked) R.drawable.ic_media_heart_on else R.drawable.ic_media_heart,
+          ).build(),
+        )
+        .addCustomAction(
+          PlaybackStateCompat.CustomAction.Builder(
+            "shuffle",
+            app.getString(R.string.media_shuffle),
+            if (shuffle) R.drawable.ic_media_shuffle_on else R.drawable.ic_media_shuffle,
+          ).build(),
         )
         .build(),
     )

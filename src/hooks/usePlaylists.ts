@@ -5,12 +5,14 @@ import type {
   ImportedCollection,
   ImportedPlaylist,
   SavedPlaylist,
-  YoutubeList,
   YoutubeTrack,
 } from "../types/youtube";
 
 const PLAYLISTS_KEY = "pocketpod.playlists";
 const DELETED_KEY = "pocketpod.playlists.deleted";
+const RESYNC_KEY = "foyu.playlists.resyncedAt";
+/** Las playlists importadas por enlace se revisan una vez por semana, con Wi-Fi. */
+const RESYNC_MS = 7 * 24 * 60 * 60 * 1000;
 export const OWN_PLAYLIST_SOURCE = "Mi playlist";
 
 export function looksLikeLink(text: string): boolean {
@@ -78,11 +80,7 @@ export interface UsePlaylistsResult {
   removeTrack: (id: string, videoId: string) => void;
   remove: (id: string) => void;
   mergeCollections: (collections: ImportedCollection[]) => void;
-  replaceAll: (
-    playlists: SavedPlaylist[],
-    deleted: Record<string, number>,
-  ) => void;
-  applyYoutubeLists: (lists: YoutubeList[]) => void;
+  resyncImported: () => Promise<void>;
 }
 
 export function usePlaylists(): UsePlaylistsResult {
@@ -297,62 +295,33 @@ export function usePlaylists(): UsePlaylistsResult {
     [commit],
   );
 
-  const replaceAll = useCallback(
-    (nextPlaylists: SavedPlaylist[], nextDeleted: Record<string, number>) => {
-      commit(nextPlaylists, nextDeleted);
-    },
-    [commit],
-  );
-
-  /** YouTube Music manda en sus listas; las demás no se tocan. */
-  const applyYoutubeLists = useCallback(
-    (lists: YoutubeList[]) => {
-      const now = Date.now();
-      const incoming = new Map(lists.map((list) => [list.id, list]));
-      const nextDeleted = { ...deletedRef.current };
-      const next: SavedPlaylist[] = [];
-
-      for (const item of playlistsRef.current) {
-        const list = incoming.get(item.id);
-        if (list) {
-          incoming.delete(item.id);
-          const changed =
-            item.title !== list.title || !sameTracks(item.tracks, list.tracks);
-          next.push({
-            ...item,
-            title: list.title,
-            tracks: list.tracks,
-            source: "YouTube Music",
-            sourceLink: list.id,
-            youtubeSynced: true,
-            updatedAt: changed || !item.youtubeSynced ? now : item.updatedAt,
-          });
-        } else if (item.youtubeSynced) {
-          nextDeleted[item.id] = now;
-        } else {
-          next.push(item);
-        }
+  /**
+   * Como Mochy: sin iniciar sesión, vuelve a leer el enlace de cada playlist
+   * importada y la deja igual que en Spotify, Apple Music o Deezer.
+   */
+  const resyncImported = useCallback(async () => {
+    const last = Number(localStorage.getItem(RESYNC_KEY) ?? 0);
+    if (Date.now() - last < RESYNC_MS || importingRef.current) return;
+    const due = playlistsRef.current.filter((item) => item.sourceLink && !item.youtubeSynced);
+    if (due.length === 0) return;
+    localStorage.setItem(RESYNC_KEY, String(Date.now()));
+    for (const item of due) {
+      try {
+        const fresh = await fetchPlaylist(item.sourceLink ?? "");
+        if (sameTracks(item.tracks, fresh.tracks)) continue;
+        commit(
+          playlistsRef.current.map((saved) =>
+            saved.id === item.id ? { ...saved, tracks: fresh.tracks, updatedAt: Date.now() } : saved,
+          ),
+        );
+      } catch {
+        // Si un enlace dejó de ser público, la playlist se queda como estaba.
       }
-
-      for (const list of incoming.values()) {
-        delete nextDeleted[list.id];
-        next.push({
-          id: list.id,
-          title: list.title,
-          source: "YouTube Music",
-          sourceLink: list.id,
-          tracks: list.tracks,
-          importedAt: now,
-          updatedAt: now,
-          youtubeSynced: true,
-        });
-      }
-      commit(next, nextDeleted);
-    },
-    [commit],
-  );
+    }
+  }, [commit]);
 
   return {
+    resyncImported,
     playlists,
     deleted,
     importing,
@@ -365,7 +334,5 @@ export function usePlaylists(): UsePlaylistsResult {
     removeTrack,
     remove,
     mergeCollections,
-    replaceAll,
-    applyYoutubeLists,
   };
 }

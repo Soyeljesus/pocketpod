@@ -124,6 +124,9 @@ async fn read_external(http: &reqwest::Client, url: Url) -> Result<ExternalPlayl
     }
 
     let (final_url, html) = fetch(http, url).await?;
+    if host_of(&final_url) == "music.apple.com" {
+        return read_apple(&final_url, &html);
+    }
     let source = source_name(&host_of(&final_url));
     let id = format!("web:{:016x}", stable_hash(final_url.as_str()));
     playlist_from_html(&html, id, source)
@@ -208,6 +211,55 @@ async fn read_deezer(
     }
 
     finish_playlist(format!("deezer:{kind}:{id}"), title, "Deezer".to_string(), tracks)
+}
+
+/// Apple Music incluye la lista en un JSON dentro de la página pública, sin
+/// iniciar sesión. shortcut: la página solo trae las primeras ~100 canciones;
+/// para listas más largas haría falta la API de Apple con cuenta.
+fn read_apple(url: &Url, html: &str) -> Result<ExternalPlaylist, String> {
+    let start = html.find("id=\"serialized-server-data\"").ok_or(UNREADABLE)?;
+    let open = start + html[start..].find('>').ok_or(UNREADABLE)? + 1;
+    let end = open + html[open..].find("</script>").ok_or(UNREADABLE)?;
+    let root: Value = serde_json::from_str(&html[open..end]).map_err(|_| UNREADABLE.to_string())?;
+    let sections = root
+        .pointer("/data/0/data/sections")
+        .or_else(|| root.pointer("/0/data/sections"))
+        .and_then(Value::as_array)
+        .ok_or(UNREADABLE)?;
+    let kind = |section: &Value| section.get("itemKind").and_then(Value::as_str).unwrap_or("").to_string();
+    let title = sections
+        .iter()
+        .find(|section| kind(section).ends_with("DetailHeaderLockup"))
+        .and_then(|section| text_field(section.pointer("/items/0")?, &["title"]))
+        .unwrap_or_else(|| "Playlist de Apple Music".to_string());
+    let tracks = sections
+        .iter()
+        .filter(|section| matches!(kind(section).as_str(), "trackLockup" | "songLockup" | "musicTrackLockup"))
+        .filter_map(|section| section.get("items")?.as_array())
+        .flatten()
+        .filter_map(|item| {
+            let artist = text_field(item, &["artistName"]).or_else(|| {
+                let names: Vec<&str> = item
+                    .get("subtitleLinks")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|link| link.get("title")?.as_str())
+                    .collect();
+                (!names.is_empty()).then(|| names.join(", "))
+            })?;
+            Some(ExternalTrack {
+                title: text_field(item, &["title"])?,
+                artist,
+                duration_sec: item.get("duration").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0,
+            })
+        })
+        .collect();
+    finish_playlist(
+        format!("apple:{:016x}", stable_hash(url.path())),
+        title,
+        "Apple Music".to_string(),
+        tracks,
+    )
 }
 
 fn deezer_tracks(data: Option<&Value>) -> Vec<ExternalTrack> {
@@ -702,6 +754,30 @@ fn best_match(wanted: &ExternalTrack, candidates: Vec<Track>) -> Option<Track> {
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, candidate)| candidate)
+}
+
+#[cfg(test)]
+mod apple_tests {
+    use super::*;
+
+    #[test]
+    fn lee_la_playlist_de_apple_music() {
+        let html = r#"<html><script type="application/json" id="serialized-server-data">{"data":[{"data":{"sections":[
+            {"itemKind":"containerDetailHeaderLockup","items":[{"title":"Mis favoritas"}]},
+            {"itemKind":"trackLockup","items":[
+                {"title":"VOGUE","artistName":"Don Toliver","duration":187907},
+                {"title":"Otra","subtitleLinks":[{"title":"A"},{"title":"B"}],"duration":60000}
+            ]}]}}]}</script></html>"#;
+        let url = Url::parse("https://music.apple.com/us/playlist/x/pl.abc").unwrap();
+        let list = read_apple(&url, html).unwrap();
+        assert_eq!(list.title, "Mis favoritas");
+        assert_eq!(list.source, "Apple Music");
+        assert_eq!(list.tracks.len(), 2);
+        assert_eq!(list.tracks[0].artist, "Don Toliver");
+        assert_eq!(list.tracks[1].artist, "A, B");
+        assert!((list.tracks[0].duration_sec - 187.907).abs() < 0.01);
+        assert!(read_apple(&url, "<html></html>").is_err());
+    }
 }
 
 #[cfg(test)]

@@ -1,17 +1,83 @@
 import { useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { AccountPanel } from "../AccountSheet";
-import type { UseCloudSyncResult } from "../../hooks/useCloudSync";
 import type { UseProfileResult } from "../../hooks/useProfile";
 import type { ThemePreference } from "../../hooks/useAppearance";
 import type { UseUpdateCheckResult } from "../../hooks/useUpdateCheck";
 import { Icon } from "./icons";
 import { AUTO_DOWNLOAD_LIMITS_MB } from "../../hooks/useAutoDownload";
 import type { AutoDownloadSettings } from "../../hooks/useAutoDownload";
+import { EQ_BANDS, EQ_PRESETS, loadSound, setSound } from "../../services/audioFx";
+import type { SoundSettings } from "../../services/audioFx";
+
+const bandLabel = (hz: number) => (hz >= 1000 ? `${hz / 1000} kHz` : `${hz} Hz`);
+
+/** Ecualizador y sala: se guardan solos y suenan al momento. */
+function SoundSection() {
+  const [sound, setLocal] = useState<SoundSettings>(loadSound);
+  const update = (next: SoundSettings) => {
+    setLocal(next);
+    setSound(next);
+  };
+  const preset = Object.keys(EQ_PRESETS).find((name) =>
+    EQ_PRESETS[name].every((gain, index) => gain === sound.eq[index]),
+  );
+  return (
+    <>
+      <h3>Sonido</h3>
+      <p className="m-hint">Ecualizador: elige un estilo o mueve cada banda a tu gusto.</p>
+      <div className="m-segmented" role="radiogroup" aria-label="Estilo de sonido">
+        {Object.keys(EQ_PRESETS).map((name) => (
+          <button
+            type="button"
+            role="radio"
+            key={name}
+            aria-checked={preset === name}
+            className={preset === name ? "active" : ""}
+            onClick={() => update({ ...sound, eq: EQ_PRESETS[name] })}
+          >
+            {name}
+          </button>
+        ))}
+      </div>
+      <div className="m-eq-bands">
+        {EQ_BANDS.map((hz, index) => (
+          <label key={hz}>
+            <span>{bandLabel(hz)}</span>
+            <input
+              type="range"
+              min={-12}
+              max={12}
+              step={1}
+              value={sound.eq[index]}
+              onChange={(event) =>
+                update({
+                  ...sound,
+                  eq: sound.eq.map((gain, i) => (i === index ? Number(event.target.value) : gain)),
+                })
+              }
+            />
+            <small>{sound.eq[index] > 0 ? `+${sound.eq[index]}` : sound.eq[index]} dB</small>
+          </label>
+        ))}
+        <label>
+          <span>Sala</span>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={5}
+            value={Math.round(sound.reverb * 100)}
+            onChange={(event) => update({ ...sound, reverb: Number(event.target.value) / 100 })}
+          />
+          <small>{sound.reverb === 0 ? "No" : `${Math.round(sound.reverb * 100)} %`}</small>
+        </label>
+      </div>
+    </>
+  );
+}
 
 export interface ProfileSettings {
   profile: UseProfileResult;
-  cloud: UseCloudSyncResult;
   theme: ThemePreference;
   onThemeChange: (theme: ThemePreference) => void;
   updates: UseUpdateCheckResult;
@@ -63,7 +129,7 @@ export function Avatar({
 export type ProfileSection = "account" | "settings" | "about";
 
 const MENU: Array<[ProfileSection, string, "user" | "settings" | "info"]> = [
-  ["account", "Cuenta", "user"],
+  ["account", "Perfil", "user"],
   ["settings", "Configuración", "settings"],
   ["about", "Sobre FoYu", "info"],
 ];
@@ -78,7 +144,7 @@ export function ProfileButtons({
 }) {
   const { update, openSheet } = settings.updates;
   const [open, setOpen] = useState(false);
-  const { profile, cloud } = settings;
+  const { profile } = settings;
 
   useEffect(() => {
     if (!open) return;
@@ -120,7 +186,7 @@ export function ProfileButtons({
               <Avatar photo={profile.displayPhoto} name={profile.displayName} />
               <span>
                 <strong>{profile.displayName || "Tu perfil"}</strong>
-                <small>{cloud.user?.email ?? "Sin cuenta"}</small>
+                <small>Tus datos se quedan en este dispositivo</small>
               </span>
             </div>
             {MENU.map(([section, label, icon]) => (
@@ -161,7 +227,7 @@ export function ProfilePanel({
   onClose?: () => void;
   section?: ProfileSection;
 }) {
-  const { profile, cloud, updates } = settings;
+  const { profile, updates } = settings;
   const fileInput = useRef<HTMLInputElement | null>(null);
   const root = useRef<HTMLDivElement | null>(null);
   const [draft, setDraft] = useState(profile.name);
@@ -236,7 +302,7 @@ export function ProfilePanel({
           <input
             value={draft}
             maxLength={60}
-            placeholder={cloud.user?.name || "Escribe cómo quieres llamarte"}
+            placeholder="Escribe cómo quieres llamarte"
             onChange={(event) => setDraft(event.target.value)}
             onBlur={saveName}
             onKeyDown={(event) => {
@@ -245,7 +311,7 @@ export function ProfilePanel({
           />
         </label>
         <small className="m-profile-email">
-          {cloud.user ? cloud.user.email : "Sin cuenta: tus datos se quedan en este dispositivo"}
+          Tus datos se quedan en este dispositivo
         </small>
         {profile.hasCustomPhoto && (
           <button type="button" className="m-link-btn" onClick={profile.clearPhoto}>
@@ -253,18 +319,6 @@ export function ProfilePanel({
           </button>
         )}
         {profile.error && <p className="m-error">{profile.error}</p>}
-      </section>
-
-      <section className="m-settings-group">
-        <h3>Cuenta</h3>
-        {cloud.available ? (
-          <AccountPanel cloud={cloud} />
-        ) : (
-          <p className="m-hint">
-            Esta versión no incluye cuentas. Tu música se guarda en este
-            dispositivo; usa Exportar e Importar archivo para llevarla a otro.
-          </p>
-        )}
       </section>
 
       <section className="m-settings-group" data-section="settings">
@@ -301,6 +355,7 @@ export function ProfilePanel({
             </button>
           ))}
         </div>
+        <SoundSection />
         <h3>Descargar solo con Wi-Fi</h3>
         <p className="m-hint">
           Baja tus Me gusta y lo que más escuchas para oírlo sin internet, hasta el
@@ -373,8 +428,7 @@ export function ProfilePanel({
         <h3>Sobre FoYu</h3>
         <p className="m-hint">
           FoYu {updates.version} reúne tu música en un reproductor libre para
-          Android y Windows. Tu biblioteca se guarda en tu dispositivo y, si
-          inicias sesión, en tu cuenta.
+          Android y Windows. Tu biblioteca se guarda en tu dispositivo.
         </p>
         <p className="m-hint">
           Las listas de Inicio salen de YouTube Music: listas de la comunidad,

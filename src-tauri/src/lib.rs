@@ -1,7 +1,5 @@
 pub mod music;
 mod commands;
-#[cfg(not(target_os = "android"))]
-mod desktop_auth;
 mod media;
 
 use std::sync::Arc;
@@ -67,10 +65,8 @@ pub fn run() {
             commands::save_text_file,
             commands::leave_app,
             commands::network_unmetered,
-            commands::google_sign_in,
-            commands::google_clear_credential,
-            commands::youtube_library_fetch,
-            commands::youtube_disconnect,
+            commands::account_login,
+            commands::account_collections,
             commands::update_download,
             commands::update_install,
             commands::music_bridge_info

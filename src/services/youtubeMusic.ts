@@ -58,6 +58,7 @@ export function normalizeTrack(raw: any): YoutubeTrack {
 export async function searchYoutubeMusic(
   query: string,
   limit = 20,
+  kind: "song" | "video" = "song",
 ): Promise<YoutubeTrack[]> {
   const info = await getBridgeInfo();
   if (!info.available) {
@@ -68,6 +69,7 @@ export async function searchYoutubeMusic(
     q: query,
     limit: String(limit),
   });
+  if (kind === "video") params.set("kind", "video");
   const url = `${info.baseUrl}/search?${params.toString()}&${authQuery(info)}`;
 
   const response = await fetch(url, { headers: { Accept: "application/json" } });
@@ -281,7 +283,37 @@ export async function importLibraryFile(
   content: string,
 ): Promise<LibraryImportResult> {
   const response = await postLibrary("/library/import", { fileName, content });
-  const data = await response.json();
+  return parseImportResult(await response.json());
+}
+
+/** Lista de la cuenta de Spotify o Apple Music. */
+export interface RemoteList {
+  id: string;
+  name: string;
+  count: number | null;
+  liked: boolean;
+  image: string | null;
+  owner: string | null;
+}
+
+/** Abre la página oficial del servicio para iniciar sesión y devuelve sus listas. */
+export function accountLogin(
+  service: "spotify" | "apple" | "youtube",
+): Promise<{ name: string | null; lists: RemoteList[] }> {
+  return invoke("account_login", { service });
+}
+
+/** Trae las canciones de las listas elegidas y las busca en YouTube Music. */
+export async function importAccountLists(lists: RemoteList[]): Promise<LibraryImportResult> {
+  const collections = await invoke<unknown[]>("account_collections", {
+    ids: lists.map((list) => list.id),
+    names: lists.map((list) => list.name),
+  });
+  const response = await postLibrary("/library/match", collections);
+  return parseImportResult(await response.json());
+}
+
+function parseImportResult(data: any): LibraryImportResult {
   return {
     imported: Number(data?.imported ?? 0) || 0,
     skipped: Number(data?.skipped ?? 0) || 0,

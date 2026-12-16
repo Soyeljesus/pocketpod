@@ -1,14 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { checkUnmetered } from "./hooks/useAutoDownload";
 import type { ChangeEvent, CSSProperties } from "react";
 import { onBackButtonPress } from "@tauri-apps/api/app";
 import { useMediaSession } from "./hooks/useMediaSession";
 import { looksLikeLink, usePlaylists } from "./hooks/usePlaylists";
 import { useArtworkPalette } from "./hooks/useArtworkAccent";
-import { useCloudSync } from "./hooks/useCloudSync";
 import { useYoutubeMusic } from "./hooks/useYoutubeMusic";
 import { useAutoDownload } from "./hooks/useAutoDownload";
-import type { LibrarySnapshot } from "./services/librarySync";
-import { AccountSheet } from "./components/AccountSheet";
 import { AddToPlaylistSheet } from "./components/AddToPlaylistSheet";
 import type { AppDesign } from "./components/DesignToggle";
 import { IpodShell } from "./components/ipod/IpodShell";
@@ -30,7 +28,9 @@ import {
   saveTextFile,
   updateWidget,
 } from "./services/mediaBridge";
-import { exportLibraryCsv, importLibraryFile } from "./services/youtubeMusic";
+import { exportLibraryCsv, importAccountLists, importLibraryFile } from "./services/youtubeMusic";
+import type { RemoteList } from "./services/youtubeMusic";
+import type { LibraryImportResult } from "./types/youtube";
 import type { AudioSource, DiscoverTarget, YoutubeTrack } from "./types/youtube";
 import { useDiscover } from "./hooks/useDiscover";
 import "./styles/ipod.css";
@@ -40,14 +40,6 @@ import "./styles/ipod.css";
 const IPOD_BASE_WIDTH = 380;
 const IPOD_BASE_HEIGHT = 680;
 const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
-
-const EMPTY_LIBRARY: LibrarySnapshot = {
-  version: 1,
-  playlists: [],
-  deleted: {},
-  likes: [],
-  likesUpdatedAt: 0,
-};
 
 interface NavEntry {
   view: IpodView;
@@ -151,6 +143,14 @@ function App() {
     downloadMany: youtube.downloadMany,
   });
   const playlistStore = usePlaylists();
+  useEffect(() => {
+    // Un poco después de abrir, para no competir con la primera canción.
+    const timer = window.setTimeout(() => {
+      void checkUnmetered().then((wifi) => (wifi ? playlistStore.resyncImported() : undefined));
+    }, 20_000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // El diseño no se persiste: la app siempre arranca con el moderno.
   const [design, setDesign] = useState<AppDesign>("modern");
@@ -170,7 +170,6 @@ function App() {
   }, [toast]);
   const [trackToAdd, setTrackToAdd] = useState<YoutubeTrack | null>(null);
   const [optionsTrack, setOptionsTrack] = useState<YoutubeTrack | null>(null);
-  const [accountOpen, setAccountOpen] = useState(false);
   const [libraryBusy, setLibraryBusy] = useState(false);
   const [libraryNotice, setLibraryNotice] = useState<string | null>(null);
   const [libraryError, setLibraryError] = useState<string | null>(null);
@@ -178,36 +177,9 @@ function App() {
   const fileInput = useRef<HTMLInputElement | null>(null);
   const backHandler = useRef<() => void>(() => {});
   const scale = useIpodScale();
-  const librarySnapshot = useMemo<LibrarySnapshot>(
-    () => ({
-      version: 1,
-      playlists: playlistStore.playlists,
-      deleted: playlistStore.deleted,
-      likes: youtube.likes,
-      likesUpdatedAt: youtube.likesUpdatedAt,
-    }),
-    [
-      playlistStore.playlists,
-      playlistStore.deleted,
-      youtube.likes,
-      youtube.likesUpdatedAt,
-    ],
-  );
-  const cloud = useCloudSync({
-    snapshot: librarySnapshot,
-    emptySnapshot: EMPTY_LIBRARY,
-    onApply: (next) => {
-      playlistStore.replaceAll(next.playlists, next.deleted);
-      youtube.replaceLikes(next.likes, next.likesUpdatedAt);
-    },
-    onYoutubeLibrary: (library) => {
-      playlistStore.applyYoutubeLists(library.playlists);
-      youtube.addLikes(library.likes);
-    },
-  });
   const updates = useUpdateCheck();
   const appearance = useAppearance();
-  const profile = useProfile(cloud.user);
+  const profile = useProfile();
   const desktopModern = !IS_ANDROID && design === "modern";
   const discover = useDiscover(youtube.likes, youtube.played, design === "modern");
 
@@ -255,6 +227,10 @@ function App() {
   // Android cree que está en pausa, apaga el servicio y congela la app con la
   // pantalla apagada antes de que empiece la siguiente.
   const widgetPlaying = state.status === "playing" || (isYoutube && youtube.loading);
+  const widgetLiked =
+    isYoutube && !!youtube.current &&
+    youtube.likes.some((track) => track.videoId === youtube.current?.videoId);
+  const widgetShuffle = isYoutube && youtube.shuffleMode !== "off";
 
   // Widgets y reproductor de notificaciones. Android calcula el avance del
   // tiempo; aquí solo se avisa al cambiar de canción, al pausar, al saltar a
@@ -272,6 +248,8 @@ function App() {
       palette.tint,
       palette.accent,
       Math.round(state.durationSec),
+      widgetLiked,
+      widgetShuffle,
     ].join("|");
     const now = Date.now();
     const last = widgetSent.current;
@@ -290,6 +268,8 @@ function App() {
       accent: palette.accent,
       positionMs: Math.max(0, Math.round(positionSec * 1000)),
       durationMs: Math.max(0, Math.round(state.durationSec * 1000)),
+      liked: widgetLiked,
+      shuffle: widgetShuffle,
     }).catch(() => {});
   }, [
     state.title,
@@ -300,6 +280,8 @@ function App() {
     positionSec,
     palette.tint,
     palette.accent,
+    widgetLiked,
+    widgetShuffle,
   ]);
 
   const selectedPlaylist =
@@ -326,10 +308,6 @@ function App() {
   };
 
   const goBack = () => {
-    if (accountOpen) {
-      setAccountOpen(false);
-      return;
-    }
     if (trackToAdd) {
       setTrackToAdd(null);
       return;
@@ -464,9 +442,16 @@ function App() {
     else void system.seek(seconds);
   };
 
-  const widgetActions = useRef({ playPause, skipNext, skipPrevious, seek });
+  const likeCurrent = () => {
+    if (youtube.current) youtube.toggleLike(youtube.current);
+  };
+  const widgetActions = useRef({
+    playPause, skipNext, skipPrevious, seek, likeCurrent, cycleShuffle: youtube.cycleShuffle,
+  });
   useEffect(() => {
-    widgetActions.current = { playPause, skipNext, skipPrevious, seek };
+    widgetActions.current = {
+      playPause, skipNext, skipPrevious, seek, likeCurrent, cycleShuffle: youtube.cycleShuffle,
+    };
   });
   const widgetPlayingRef = useRef(widgetPlaying);
   const positionRef = useRef(positionSec);
@@ -492,6 +477,8 @@ function App() {
       if (action === "pause" && playing) actions.playPause();
       if (action === "next") actions.skipNext();
       if (action === "previous") actions.skipPrevious();
+      if (action === "like") actions.likeCurrent();
+      if (action === "shuffle") actions.cycleShuffle();
       if (action === "rewind") actions.seek(Math.max(0, position - 10));
       if (action === "forward") {
         actions.seek(duration > 0 ? Math.min(duration - 1, position + 10) : position + 10);
@@ -548,24 +535,42 @@ function App() {
       if (file.size > MAX_IMPORT_BYTES) {
         throw new Error("El archivo es demasiado grande");
       }
-      const result = await importLibraryFile(file.name, await readTextFile(file));
-      playlistStore.mergeCollections(result.collections);
-      youtube.addLikes(
-        result.collections
-          .filter((item) => item.kind === "likes")
-          .flatMap((item) => item.tracks),
-      );
-      setLibraryNotice(
-        `${result.imported} ${
-          result.imported === 1 ? "canción importada" : "canciones importadas"
-        }` +
-          (result.skipped > 0 ? `, ${result.skipped} sin encontrar` : ""),
-      );
+      applyImport(await importLibraryFile(file.name, await readTextFile(file)));
     } catch (error) {
       setLibraryError(describeError(error));
     } finally {
       setLibraryBusy(false);
     }
+  };
+
+  const importAccount = async (lists: RemoteList[]) => {
+    setLibraryBusy(true);
+    setLibraryError(null);
+    setLibraryNotice(null);
+    try {
+      applyImport(await importAccountLists(lists));
+      return true;
+    } catch (error) {
+      setLibraryError(describeError(error));
+      return false;
+    } finally {
+      setLibraryBusy(false);
+    }
+  };
+
+  /** Me gusta a Me gusta y las playlists a la Biblioteca. */
+  const applyImport = (result: LibraryImportResult) => {
+    playlistStore.mergeCollections(result.collections);
+    youtube.addLikes(
+      result.collections
+        .filter((item) => item.kind === "likes")
+        .flatMap((item) => item.tracks),
+    );
+    setLibraryNotice(
+      `${result.imported} ${
+        result.imported === 1 ? "canción importada" : "canciones importadas"
+      }` + (result.skipped > 0 ? `, ${result.skipped} sin encontrar` : ""),
+    );
   };
 
   const importPlaylist = async (linkOrName: string) => {
@@ -613,7 +618,13 @@ function App() {
             ? youtube.results
             : [track];
 
-    void youtube.playTrack(track, queue);
+    // Desde la búsqueda la cola no son los resultados (canciones que solo se llaman
+    // parecido), sino la radio de la canción: su artista y otras parecidas.
+    const resultIds = new Set(youtube.results.map((item) => item.videoId));
+    const fromSearch =
+      resultIds.size > 0 && queue.every((item) => resultIds.has(item.videoId));
+    if (fromSearch) youtube.playRadio(track);
+    else void youtube.playTrack(track, queue);
     // En el diseño moderno se sigue en la lista: suena en el minirreproductor.
     if (design === "ipod") goTo("nowPlaying");
   };
@@ -643,10 +654,9 @@ function App() {
     playlistError: libraryError ?? playlistStore.error,
     playlistNotice: libraryNotice ?? playlistStore.notice,
     libraryBusy,
-    cloudAvailable: cloud.available,
-    onOpenAccount: () => setAccountOpen(true),
     onExportLibrary: () => void exportLibrary(),
     onImportLibrary: () => fileInput.current?.click(),
+    onImportAccount: importAccount,
     onSeek: seek,
     coverFlow: { recent: youtube.recent, upNext: coverUpNext, offset: coverOffset },
     onToggleDesign: toggleDesign,
@@ -710,12 +720,13 @@ function App() {
               youtube.playNext(track);
               notify(`«${track.title}» suena después de esta`);
             }}
+            karaoke={youtube.karaoke}
+            onToggleKaraoke={youtube.toggleKaraoke}
             onRemoveFromQueue={youtube.removeFromQueue}
             onJumpTo={youtube.jumpTo}
             onSearchText={(text) => void youtube.search(text)}
             settings={{
               profile,
-              cloud,
               theme: appearance.preference,
               onThemeChange: appearance.setPreference,
               updates,
@@ -776,9 +787,6 @@ function App() {
           hidden
           onChange={(event) => void importLibrary(event)}
         />
-        {accountOpen && (
-          <AccountSheet cloud={cloud} onClose={() => setAccountOpen(false)} />
-        )}
         {trackToAdd && (
           <AddToPlaylistSheet
             track={trackToAdd}

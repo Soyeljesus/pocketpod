@@ -64,57 +64,6 @@ pub fn save_text_file(
     .map(|result| result.saved)
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleSignInResult {
-    id_token: String,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct YoutubeTokenResult {
-    access_token: String,
-}
-
-pub fn google_sign_in(
-    handle: &AndroidMediaHandle,
-    client_id: String,
-    nonce: String,
-) -> Result<String, String> {
-    call::<GoogleSignInResult>(
-        handle,
-        "googleSignIn",
-        serde_json::json!({ "clientId": client_id, "nonce": nonce }),
-    )
-    .map(|result| result.id_token)
-}
-
-pub fn clear_google_credential(handle: &AndroidMediaHandle) -> Result<(), String> {
-    call::<Option<serde_json::Value>>(handle, "clearGoogleCredential", ()).map(|_| ())
-}
-
-pub fn youtube_access_token(
-    handle: &AndroidMediaHandle,
-    email: String,
-    interactive: bool,
-) -> Result<String, String> {
-    call::<YoutubeTokenResult>(
-        handle,
-        "youtubeAccessToken",
-        serde_json::json!({ "email": email, "interactive": interactive }),
-    )
-    .map(|result| result.access_token)
-}
-
-pub fn revoke_youtube_access(handle: &AndroidMediaHandle, email: String) -> Result<(), String> {
-    call::<Option<serde_json::Value>>(
-        handle,
-        "revokeYoutubeAccess",
-        serde_json::json!({ "email": email, "interactive": false }),
-    )
-    .map(|_| ())
-}
-
 pub fn update_widget(
     handle: &AndroidMediaHandle,
     state: crate::commands::WidgetState,
@@ -123,6 +72,20 @@ pub fn update_widget(
 }
 
 /// Descarga el APK nuevo. Puede tardar: se llama desde un hilo aparte.
+/// Espera el siguiente aviso de la página de inicio de sesión (la abre si hace falta).
+pub fn account_capture(handle: &AndroidMediaHandle, url: &str, script: &str, title: &str) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Captured {
+        data: String,
+    }
+    call::<Captured>(handle, "accountLogin", serde_json::json!({ "url": url, "script": script, "title": title }))
+        .map(|c| c.data)
+}
+
+pub fn close_account_login(handle: &AndroidMediaHandle) {
+    let _ = call::<serde_json::Value>(handle, "closeAccountLogin", serde_json::json!({}));
+}
+
 pub fn download_update(handle: &AndroidMediaHandle, url: String, version: String) -> Result<(), String> {
     call::<serde_json::Value>(
         handle,

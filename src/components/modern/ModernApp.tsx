@@ -8,8 +8,11 @@ import type { ArtworkPalette } from "../../hooks/useArtworkAccent";
 import { looksLikeLink } from "../../hooks/usePlaylists";
 import { IS_ANDROID } from "../../services/mediaBridge";
 import { useLoadMore } from "../../hooks/useLoadMore";
-import type { SearchSuggestions } from "../../services/youtubeMusic";
+import type { RemoteList, SearchSuggestions } from "../../services/youtubeMusic";
 import { sleepLabel } from "../../services/playerExtras";
+import { activeLine, fetchLyrics, lineProgress } from "../../services/lyrics";
+import type { Lyrics } from "../../services/lyrics";
+import type { KaraokeState } from "../../hooks/useYoutubeMusic";
 import type { SleepTimer } from "../../services/playerExtras";
 import type {
   DiscoverItem,
@@ -24,7 +27,7 @@ import type {
   YoutubeTrack,
 } from "../../types/youtube";
 import type { UseDiscoverResult } from "../../hooks/useDiscover";
-import { fetchDiscover, fetchPlaylist, lookupMusic } from "../../services/youtubeMusic";
+import { accountLogin, fetchDiscover, fetchPlaylist, lookupMusic } from "../../services/youtubeMusic";
 import type {
   HTMLAttributes,
   MouseEvent as ReactMouseEvent,
@@ -209,6 +212,8 @@ export interface ModernAppProps extends IpodDisplayProps {
   onPlayCollection: (tracks: YoutubeTrack[], mode: ShuffleMode) => void;
   onAddToQueue: (track: YoutubeTrack) => void;
   onPlayNext: (track: YoutubeTrack) => void;
+  karaoke: KaraokeState;
+  onToggleKaraoke: () => void;
   onRemoveFromQueue: (item: QueueItem) => void;
   onJumpTo: (item: QueueItem) => void;
   onSearchText: (text: string) => void;
@@ -732,7 +737,7 @@ function Shelves({
         return (
           <section key={shelf.title}>
             <h2>{shelf.title}</h2>
-            <div className="m-shelf">
+            <ScrollRow className="m-shelf">
               {shelf.items.map((item) => (
                 <DiscoverCard
                   key={`${item.kind}-${item.id}`}
@@ -742,7 +747,7 @@ function Shelves({
                   list={list}
                 />
               ))}
-            </div>
+            </ScrollRow>
           </section>
         );
       })}
@@ -750,10 +755,54 @@ function Shelves({
   );
 }
 
+/**
+ * Fila que se desliza de lado. En el teléfono se arrastra con el dedo; con mouse
+ * no hay cómo (la barra va oculta), así que salen flechas a los lados.
+ */
+function ScrollRow({ className, children }: { className: string; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ start: true, end: true });
+  const update = useCallback(() => {
+    const row = ref.current;
+    if (!row) return;
+    const start = row.scrollLeft <= 4;
+    const end = row.scrollLeft + row.clientWidth >= row.scrollWidth - 4;
+    setEdges((old) => (old.start === start && old.end === end ? old : { start, end }));
+  }, []);
+  // Se revisa en cada render: al llegar más canciones la fila crece sin cambiar de tamaño.
+  useEffect(update);
+  useEffect(() => {
+    const row = ref.current;
+    if (!row) return;
+    const observer = new ResizeObserver(update);
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, [update]);
+  const page = (direction: number) =>
+    ref.current?.scrollBy({ left: direction * ref.current.clientWidth * 0.9, behavior: "smooth" });
+  return (
+    <div className="m-scroll-row">
+      {!edges.start && (
+        <button type="button" className="m-scroll-arrow left" onClick={() => page(-1)} aria-label="Ver anteriores">
+          <Icon name="back" />
+        </button>
+      )}
+      <div ref={ref} className={className} onScroll={update}>
+        {children}
+      </div>
+      {!edges.end && (
+        <button type="button" className="m-scroll-arrow right" onClick={() => page(1)} aria-label="Ver más">
+          <Icon name="chevron" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** Columnas de 4 canciones que se deslizan de lado, como las Selecciones. */
 function PicksGrid({ tracks, list }: { tracks: YoutubeTrack[]; list: SharedListProps }) {
   return (
-    <div className="m-picks">
+    <ScrollRow className="m-picks">
       {tracks.map((track) => {
         const current = track.videoId === list.currentVideoId;
         const liked = list.likedIds.has(track.videoId);
@@ -797,7 +846,7 @@ function PicksGrid({ tracks, list }: { tracks: YoutubeTrack[]; list: SharedListP
           </LongPressRow>
         );
       })}
-    </div>
+    </ScrollRow>
   );
 }
 
@@ -883,6 +932,25 @@ function HomeScreen({ app, list }: ScreenProps) {
         ))}
       </div>
 
+      {(app.ytLikes.length > 0 || recent.length > 0) && (
+        <button
+          type="button"
+          className="m-mix-btn"
+          onClick={() => {
+            // Tus Me gusta y lo que has escuchado, mezclados con canciones
+            // parecidas (el aleatorio inteligente).
+            const seen = new Set<string>();
+            const seeds = [...app.ytLikes, ...app.ytPlayed].filter(
+              (track) => !seen.has(track.videoId) && !!seen.add(track.videoId),
+            );
+            app.onPlayCollection(seeds, "smart");
+          }}
+        >
+          <Icon name="sparkle" />
+          Mezcla al azar para ti
+        </button>
+      )}
+
       {discover.chip ? (
         <>
           {discover.shelvesLoading && <p className="m-empty">Cargando…</p>}
@@ -937,11 +1005,11 @@ function HomeScreen({ app, list }: ScreenProps) {
           {recent.length > 0 && (
             <section>
               <h2>Sigue escuchando</h2>
-              <div className="m-shelf">
+              <ScrollRow className="m-shelf">
                 {recent.map((track) => (
                   <TrackCard key={track.videoId} track={track} queue={recent} app={app} list={list} />
                 ))}
-              </div>
+              </ScrollRow>
             </section>
           )}
 
@@ -951,11 +1019,11 @@ function HomeScreen({ app, list }: ScreenProps) {
                 <small className="m-overline">Similares a</small>
                 {mix.artist}
               </h2>
-              <div className="m-shelf">
+              <ScrollRow className="m-shelf">
                 {mix.tracks.map((track) => (
                   <TrackCard key={track.videoId} track={track} queue={mix.tracks} app={app} list={list} />
                 ))}
-              </div>
+              </ScrollRow>
             </section>
           ))}
 
@@ -972,7 +1040,7 @@ function HomeScreen({ app, list }: ScreenProps) {
           {app.playlists.length > 0 && (
             <section>
               <h2>Tus playlists</h2>
-              <div className="m-shelf">
+              <ScrollRow className="m-shelf">
                 {app.playlists.slice(0, 12).map((playlist) => (
                   <button
                     type="button"
@@ -985,7 +1053,7 @@ function HomeScreen({ app, list }: ScreenProps) {
                     <small>{playlist.tracks.length} canciones</small>
                   </button>
                 ))}
-              </div>
+              </ScrollRow>
             </section>
           )}
 
@@ -1402,7 +1470,305 @@ function LibraryTabs({ view, app }: { view: IpodView; app: ModernAppProps }) {
   );
 }
 
+type ImportService = "spotify" | "apple" | "youtube" | "deezer";
+
+const IMPORT_SERVICES: Array<[ImportService, string, string]> = [
+  ["spotify", "Spotify", "https://open.spotify.com/playlist/…"],
+  ["apple", "Apple Music", "https://music.apple.com/…/playlist/…"],
+  ["youtube", "YouTube Music", "https://music.youtube.com/playlist?list=…"],
+  ["deezer", "Deezer", "https://www.deezer.com/playlist/…"],
+];
+
+/** Logos sencillos de cada servicio (dibujados aquí, sin imágenes externas). */
+function ServiceLogo({ service }: { service: ImportService }) {
+  if (service === "spotify") {
+    return (
+      <svg viewBox="0 0 48 48" className="m-service-logo" aria-hidden>
+        <rect width="48" height="48" rx="12" fill="#121212" />
+        <circle cx="24" cy="24" r="15" fill="#1ed760" />
+        <path d="M15.5 19.5c6-1.8 12.5-1.2 17.5 1.6M16.5 24.4c5-1.4 10.2-.9 14.3 1.4M17.5 29c4-1 8-.6 11.3 1.1" stroke="#121212" strokeWidth="2.4" strokeLinecap="round" fill="none" />
+      </svg>
+    );
+  }
+  if (service === "apple") {
+    return (
+      <svg viewBox="0 0 48 48" className="m-service-logo" aria-hidden>
+        <defs>
+          <linearGradient id="m-apple-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stopColor="#fb5c74" />
+            <stop offset="1" stopColor="#fa233b" />
+          </linearGradient>
+        </defs>
+        <rect width="48" height="48" rx="12" fill="url(#m-apple-grad)" />
+        <path d="M30 12v17.5a4.5 4.5 0 1 1-3-4.2V17l-9 2v12.5a4.5 4.5 0 1 1-3-4.2V15z" fill="#fff" />
+      </svg>
+    );
+  }
+  if (service === "youtube") {
+    return (
+      <svg viewBox="0 0 48 48" className="m-service-logo" aria-hidden>
+        <rect width="48" height="48" rx="12" fill="#ff0000" />
+        <circle cx="24" cy="24" r="11.5" fill="none" stroke="#fff" strokeWidth="2.4" />
+        <path d="M21 18.5v11l9-5.5z" fill="#fff" />
+      </svg>
+    );
+  }
+  return (
+    <svg viewBox="0 0 48 48" className="m-service-logo" aria-hidden>
+      <rect width="48" height="48" rx="12" fill="#a238ff" />
+      <path d="M12 31h5v3h-5zm7-4h5v7h-5zm7-6h5v13h-5zm7-6h5v19h-5z" fill="#fff" />
+    </svg>
+  );
+}
+
+const LOGIN_SERVICES = new Set<ImportService>(["spotify", "apple", "youtube"]);
+
+/**
+ * Como Mochy: en Spotify y Apple Music inicias sesión en su página oficial y
+ * eliges qué traer (Canciones que te gustan, playlists). También se puede
+ * pegar el enlace de una playlist pública o subir un CSV.
+ */
+function ImportSheet({ app, onClose }: { app: ModernAppProps; onClose: () => void }) {
+  const [service, setService] = useState<ImportService | null>(null);
+  const [mode, setMode] = useState<"setup" | "link" | "pick">("setup");
+  const [link, setLink] = useState("");
+  const [lists, setLists] = useState<RemoteList[]>([]);
+  const [account, setAccount] = useState<string | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [waiting, setWaiting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const chosen = IMPORT_SERVICES.find(([id]) => id === service);
+
+  const choose = (id: ImportService) => {
+    setService(id);
+    setMode(LOGIN_SERVICES.has(id) ? "setup" : "link");
+    setError(null);
+  };
+  const back = () => {
+    if (mode === "pick" || (mode === "link" && service && LOGIN_SERVICES.has(service))) {
+      setMode("setup");
+    } else {
+      setService(null);
+    }
+    setError(null);
+  };
+  const login = async () => {
+    if (service !== "spotify" && service !== "apple" && service !== "youtube") return;
+    setWaiting(true);
+    setError(null);
+    try {
+      const found = await accountLogin(service);
+      setLists(found.lists);
+      setAccount(found.name);
+      setPicked(new Set());
+      setMode("pick");
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      if (text !== "account_cancelled") setError(text);
+    } finally {
+      setWaiting(false);
+    }
+  };
+  const toggle = (id: string) => {
+    const next = new Set(picked);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setPicked(next);
+  };
+  const importPicked = async () => {
+    if (await app.onImportAccount(lists.filter((list) => picked.has(list.id)))) onClose();
+  };
+  const paste = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) setLink(text.trim());
+    } catch {
+      // Sin permiso para leer el portapapeles: se pega a mano en el campo.
+    }
+  };
+  const submitLink = async (event: FormEvent) => {
+    event.preventDefault();
+    closeKeyboard();
+    if (await app.onImportPlaylist(link)) onClose();
+  };
+
+  const title = !chosen
+    ? "Importar música"
+    : mode === "setup"
+      ? `Configuración de ${chosen[1]}`
+      : mode === "pick"
+        ? "Qué importar"
+        : `Enlace de ${chosen[1]}`;
+  const subtitle = !chosen
+    ? "Elige de dónde traer tu música"
+    : mode === "setup"
+      ? "Iniciarás sesión en tu cuenta. FoYu nunca ve tu contraseña."
+      : mode === "pick"
+        ? account
+          ? `Sesión iniciada como ${account}`
+          : `Sesión iniciada en ${chosen[1]}`
+        : "Copia el enlace de la playlist en la app del servicio (Compartir → Copiar enlace)";
+
+  return (
+    <div className="sheet-backdrop" onClick={app.libraryBusy ? undefined : onClose}>
+      <section
+        className="sheet m-track-sheet m-import-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Importar música"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="sheet-header">
+          <div>
+            <strong>{title}</strong>
+            <small>{subtitle}</small>
+          </div>
+          <button
+            type="button"
+            disabled={app.libraryBusy}
+            onClick={chosen ? back : onClose}
+          >
+            {chosen ? "Atrás" : "Cerrar"}
+          </button>
+        </header>
+
+        {!chosen ? (
+          <div className="sheet-list m-option-list m-import-list">
+            {IMPORT_SERVICES.map(([id, name]) => (
+              <button type="button" key={id} onClick={() => choose(id)}>
+                <ServiceLogo service={id} />
+                <span>
+                  <strong>{name}</strong>
+                  <small>
+                    {LOGIN_SERVICES.has(id)
+                      ? "Canciones que te gustan y playlists"
+                      : "Playlists públicas por enlace"}
+                  </small>
+                </span>
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={app.libraryBusy}
+              onClick={() => {
+                onClose();
+                app.onImportLibrary();
+              }}
+            >
+              <span className="m-service-logo m-service-file">
+                <Icon name="download" />
+              </span>
+              <span>
+                <strong>Archivo CSV</strong>
+                <small>Toda tu biblioteca de una vez (por ejemplo, de Exportify)</small>
+              </span>
+            </button>
+          </div>
+        ) : mode === "setup" ? (
+          <div className="m-import-form">
+            <ServiceLogo service={chosen[0]} />
+            <p className="m-hint">
+              Se abre la página oficial de {chosen[1]}. Inicia sesión ahí y vuelve:
+              verás tus playlists y tus canciones que te gustan para elegir.
+            </p>
+            {error && <p className="m-error">{error}</p>}
+            <button type="button" className="m-primary" disabled={waiting} onClick={() => void login()}>
+              {waiting ? <span className="m-spinner" /> : <Icon name="user" />}
+              {waiting ? "Esperando a que inicies sesión…" : "Abrir inicio de sesión"}
+            </button>
+            <button type="button" className="m-link-btn" onClick={() => setMode("link")}>
+              O pega el enlace de una playlist pública
+            </button>
+          </div>
+        ) : mode === "pick" ? (
+          <div className="m-import-form">
+            <button
+              type="button"
+              className="m-link-btn m-select-all"
+              onClick={() =>
+                setPicked(picked.size === lists.length ? new Set() : new Set(lists.map((list) => list.id)))
+              }
+            >
+              {picked.size === lists.length ? "Quitar selección" : "Seleccionar todo"}
+            </button>
+            <div className="m-import-pick">
+              {lists.map((list) => (
+                <button
+                  type="button"
+                  key={list.id}
+                  role="checkbox"
+                  aria-checked={picked.has(list.id)}
+                  className={picked.has(list.id) ? "on" : ""}
+                  onClick={() => toggle(list.id)}
+                >
+                  <span className="m-pick-cover">
+                    {list.image ? <img src={list.image} alt="" loading="lazy" /> : <Icon name={list.liked ? "heartFilled" : "note"} />}
+                    <span className="m-check">{picked.has(list.id) && <Icon name="check" />}</span>
+                  </span>
+                  <strong>{list.liked ? "Canciones que te gustan" : list.name}</strong>
+                  <small>
+                    {list.count != null
+                      ? `${list.count} canciones`
+                      : list.liked
+                        ? "Van a Me gusta"
+                        : list.owner
+                        ? `de ${list.owner}`
+                        : "Playlist"}
+                  </small>
+                </button>
+              ))}
+            </div>
+            {app.playlistError && <p className="m-error">{app.playlistError}</p>}
+            <button
+              type="button"
+              className="m-primary"
+              disabled={picked.size === 0 || app.libraryBusy}
+              onClick={() => void importPicked()}
+            >
+              {app.libraryBusy ? <span className="m-spinner" /> : <Icon name="download" />}
+              {app.libraryBusy
+                ? "Importando… puede tardar unos minutos"
+                : picked.size === 0
+                  ? "Elige qué importar"
+                  : `Importar ${picked.size}`}
+            </button>
+          </div>
+        ) : (
+          <form className="m-import-form" onSubmit={submitLink}>
+            <ServiceLogo service={chosen[0]} />
+            <div className="m-field">
+              <Icon name="link" />
+              <input
+                value={link}
+                onChange={(event) => setLink(event.target.value)}
+                placeholder={chosen[2]}
+                aria-label={`Enlace de una playlist de ${chosen[1]}`}
+                autoComplete="off"
+                spellCheck={false}
+                enterKeyHint="go"
+              />
+              <button type="button" onClick={() => void paste()}>
+                Pegar
+              </button>
+            </div>
+            {app.playlistError && <p className="m-error">{app.playlistError}</p>}
+            <button
+              type="submit"
+              className="m-primary"
+              disabled={app.playlistImporting || !looksLikeLink(link)}
+            >
+              {app.playlistImporting ? <span className="m-spinner" /> : <Icon name="download" />}
+              {app.playlistImporting ? "Importando…" : "Importar playlist"}
+            </button>
+          </form>
+        )}
+      </section>
+    </div>
+  );
+}
+
 function PlaylistsScreen({ app }: { app: ModernAppProps }) {
+  const [importOpen, setImportOpen] = useState(false);
   const [value, setValue] = useState("");
   const isLink = looksLikeLink(value);
 
@@ -1417,12 +1783,23 @@ function PlaylistsScreen({ app }: { app: ModernAppProps }) {
       <h1 className="m-title">Biblioteca</h1>
       <LibraryTabs view="playlists" app={app} />
 
+      <button type="button" className="m-import-card" onClick={() => setImportOpen(true)}>
+        <span className="m-import-logos">
+          {IMPORT_SERVICES.map(([id]) => (
+            <ServiceLogo key={id} service={id} />
+          ))}
+        </span>
+        <strong>¡Importa tu música aquí!</strong>
+        <small>Inicia sesión en Spotify, Apple Music o YouTube Music, o pega un enlace</small>
+      </button>
+      {importOpen && <ImportSheet app={app} onClose={() => setImportOpen(false)} />}
+
       <form className="m-field" onSubmit={submit}>
         <Icon name={isLink ? "link" : "plus"} />
         <input
           value={value}
           onChange={(event) => setValue(event.target.value)}
-          placeholder="Pega un enlace o crea una"
+          placeholder="Nombre de una playlist nueva"
           aria-label="Enlace de una playlist o nombre de una nueva"
           autoComplete="off"
           spellCheck={false}
@@ -1722,6 +2099,92 @@ function TrackOptions({
   );
 }
 
+/** Lo que dice el karaoke arriba de la letra. */
+function karaokeLabel(karaoke: KaraokeState): string {
+  switch (karaoke.mode) {
+    case "searching":
+      return "Buscando la versión instrumental…";
+    case "none":
+      return "Esta canción no tiene versión instrumental en YouTube";
+    case "ready":
+      return "Karaoke · versión instrumental";
+    default:
+      return "";
+  }
+}
+
+/** Letra sincronizada: la línea que se canta resaltada; tocar una línea salta ahí. */
+function LyricsPanel({
+  track,
+  positionSec,
+  karaoke,
+  onSeek,
+}: {
+  track: YoutubeTrack;
+  positionSec: number;
+  karaoke: boolean;
+  onSeek: (seconds: number) => void;
+}) {
+  const [lyrics, setLyrics] = useState<Lyrics | null | "loading">("loading");
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let alive = true;
+    setLyrics("loading");
+    void fetchLyrics(track).then((found) => alive && setLyrics(found));
+    return () => {
+      alive = false;
+    };
+  }, [track]);
+
+  const lines = lyrics && lyrics !== "loading" ? lyrics.lines : [];
+  const current = activeLine(lines, positionSec);
+  useEffect(() => {
+    box.current
+      ?.querySelector(".current")
+      ?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [current]);
+
+  return (
+    <div ref={box} className={`m-lyrics ${karaoke ? "karaoke" : ""}`}>
+      {lyrics === "loading" ? (
+        <p className="m-lyrics-note">Buscando la letra…</p>
+      ) : !lyrics ? (
+        <p className="m-lyrics-note">No encontramos la letra de esta canción</p>
+      ) : lines.length === 0 ? (
+        <p className="m-lyrics-plain">{lyrics.plain}</p>
+      ) : (
+        lines.map((line, index) => {
+          const distance = Math.abs(index - current);
+          // Se pinta palabra por palabra en orden de lectura, así el renglón
+          // de abajo espera su turno aunque la línea ocupe dos.
+          const words = line.text.split(" ");
+          const filled = index === current ? lineProgress(lines, index, positionSec) * words.length : 0;
+          return (
+            <button
+              type="button"
+              key={`${line.time}-${index}`}
+              className={index === current ? "current" : ""}
+              style={{ filter: distance ? `blur(${Math.min(distance, 4) * 1.1}px)` : undefined }}
+              onClick={() => onSeek(line.time)}
+            >
+              {index === current
+                ? words.map((word, i) => (
+                    <span
+                      key={i}
+                      style={{ backgroundSize: `${Math.min(1, Math.max(0, filled - i)) * 100}% 100%, 100% 100%` }}
+                    >
+                      {word}{i < words.length - 1 ? " " : ""}
+                    </span>
+                  ))
+                : line.text}
+            </button>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
 function FullPlayer({
   app,
   list,
@@ -1729,6 +2192,8 @@ function FullPlayer({
 }: ScreenProps & { onClose: () => void }) {
   const { state, ytCurrent } = app;
   const [queueOpen, setQueueOpen] = useState(false);
+  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const karaoke = app.karaoke.mode !== "off";
   const [sleepOpen, setSleepOpen] = useState(false);
   const sleepText = useSleepLabel(app.sleepTimer);
   const isYoutube = app.source === "youtube" && ytCurrent !== null;
@@ -1757,18 +2222,77 @@ function FullPlayer({
             <small>Sonando desde</small>
             <strong>{state.album || "FoYu"}</strong>
           </div>
-          <span aria-hidden />
+          {isYoutube ? (
+            <span className="m-player-tools">
+              <button
+                type="button"
+                className={`m-icon-btn filled ${lyricsOpen ? "accent" : ""}`}
+                onClick={() => setLyricsOpen(!lyricsOpen)}
+                aria-pressed={lyricsOpen}
+                aria-label="Letra"
+              >
+                <Icon name="lyrics" />
+              </button>
+              <button
+                type="button"
+                className={`m-icon-btn filled ${karaoke ? "accent" : ""}`}
+                onClick={app.onToggleKaraoke}
+                aria-pressed={karaoke}
+                aria-label={karaoke ? "Quitar karaoke" : "Karaoke: quitar la voz y ver la letra"}
+              >
+                <Icon name="mic" />
+              </button>
+            </span>
+          ) : (
+            <span aria-hidden />
+          )}
         </div>
 
-        <div className={`m-player-art ${playing ? "" : "paused"}`}>
-          <PlayerArtwork
-            key={state.artworkDataUrl}
-            url={state.artworkDataUrl}
-            label={state.album || state.title}
-          />
-        </div>
+        {isYoutube && (lyricsOpen || karaoke) ? (
+          <>
+            {karaoke && (
+              <p className="m-karaoke-mode">
+                {karaokeLabel(app.karaoke)}
+              </p>
+            )}
+            <div className="m-lyrics-head">
+              <PlayerArtwork
+                key={state.artworkDataUrl}
+                url={state.artworkDataUrl}
+                label={state.album || state.title}
+              />
+              <div className="m-track-text">
+                <strong>{state.title}</strong>
+                <small>{state.artist}</small>
+              </div>
+              <button
+                type="button"
+                className={`m-icon-btn filled ${liked ? "accent" : ""}`}
+                onClick={() => app.onToggleLike(ytCurrent)}
+                aria-pressed={liked}
+                aria-label={liked ? "Quitar de Me gusta" : "Añadir a Me gusta"}
+              >
+                <Icon name={liked ? "heartFilled" : "heart"} />
+              </button>
+            </div>
+            <LyricsPanel
+              track={ytCurrent}
+              positionSec={app.positionSec}
+              karaoke={karaoke}
+              onSeek={app.onSeek}
+            />
+          </>
+        ) : (
+          <div className={`m-player-art ${playing ? "" : "paused"}`}>
+            <PlayerArtwork
+              key={state.artworkDataUrl}
+              url={state.artworkDataUrl}
+              label={state.album || state.title}
+            />
+          </div>
+        )}
 
-        <div className="m-player-info">
+        <div className="m-player-info" hidden={isYoutube && (lyricsOpen || karaoke)}>
           <div className="m-track-text">
             <strong>{state.title}</strong>
             <small>{state.artist}</small>

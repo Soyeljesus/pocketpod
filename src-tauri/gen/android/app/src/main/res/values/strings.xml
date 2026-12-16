@@ -9,6 +9,9 @@
     <string name="widget_play">"Reproducir"</string>
     <string name="widget_pause">"Pausar"</string>
     <string name="widget_next">"Siguiente"</string>
+    <string name="media_like">"Me gusta"</string>
+    <string name="media_unlike">"Quitar de Me gusta"</string>
+    <string name="media_shuffle">"Aleatorio"</string>
     <string name="widget_previous">"Anterior"</string>
     <string name="widget_rewind">"Retroceder 10 segundos"</string>
     <string name="widget_forward">"Adelantar 10 segundos"</string>

@@ -96,19 +96,6 @@ export interface SavedPlaylist {
   youtubeSynced: boolean;
 }
 
-export interface YoutubeList {
-  id: string;
-  title: string;
-  tracks: YoutubeTrack[];
-}
-
-/** Lectura de la biblioteca de la cuenta de YouTube Music. */
-export interface YoutubeLibrary {
-  playlists: YoutubeList[];
-  likes: YoutubeTrack[];
-  skipped: number;
-}
-
 /** Grupo de canciones leído de un archivo importado. */
 export interface ImportedCollection {
   id: string;

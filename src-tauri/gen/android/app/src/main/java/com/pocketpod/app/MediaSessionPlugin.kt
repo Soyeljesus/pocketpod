@@ -1,28 +1,10 @@
 package com.pocketpod.app
 
-import android.accounts.Account
 import android.app.Activity
 import android.content.Intent
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
-import androidx.activity.result.IntentSenderRequest
 import androidx.core.content.ContextCompat
-import androidx.credentials.ClearCredentialStateRequest
-import androidx.credentials.CredentialManager
-import androidx.credentials.CredentialManagerCallback
-import androidx.credentials.CustomCredential
-import androidx.credentials.GetCredentialRequest
-import androidx.credentials.GetCredentialResponse
-import androidx.credentials.exceptions.ClearCredentialException
-import androidx.credentials.exceptions.GetCredentialCancellationException
-import androidx.credentials.exceptions.GetCredentialException
-import com.google.android.gms.auth.api.identity.AuthorizationRequest
-import com.google.android.gms.auth.api.identity.AuthorizationResult
-import com.google.android.gms.auth.api.identity.Identity
-import com.google.android.gms.auth.api.identity.RevokeAccessRequest
-import com.google.android.gms.common.api.Scope
-import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
-import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -49,6 +31,15 @@ class WidgetArgs {
   var accent: String = ""
   var positionMs: Long = 0
   var durationMs: Long = 0
+  var liked: Boolean = false
+  var shuffle: Boolean = false
+}
+
+@InvokeArg
+class AccountLoginArgs {
+  var url: String = ""
+  var script: String = ""
+  var title: String = ""
 }
 
 @InvokeArg
@@ -57,21 +48,7 @@ class UpdateArgs {
   var version: String = ""
 }
 
-@InvokeArg
-class GoogleSignInArgs {
-  var clientId: String = ""
-  var nonce: String = ""
-}
-
-@InvokeArg
-class YoutubeAccessArgs {
-  var email: String = ""
-  var interactive: Boolean = false
-}
-
-private const val YOUTUBE_READONLY_SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
-
-/** Funciones nativas de FoYu: archivos, cuenta y salida al segundo plano. */
+/** Funciones nativas de FoYu: archivos, widgets y salida al segundo plano. */
 @TauriPlugin
 class MediaSessionPlugin(private val activity: Activity) : Plugin(activity) {
   private var pendingFileContent: String? = null
@@ -85,9 +62,24 @@ class MediaSessionPlugin(private val activity: Activity) : Plugin(activity) {
     page = WeakReference(webView)
     current = WeakReference(this)
     FoYuWidgets.refresh(activity)
+    // Al desconectar audífonos o Bluetooth, Android avisa antes de que el
+    // sonido salga por la bocina: se pausa como en cualquier reproductor.
+    ContextCompat.registerReceiver(
+      activity,
+      noisy,
+      android.content.IntentFilter(android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+      ContextCompat.RECEIVER_EXPORTED,
+    )
+  }
+
+  private val noisy = object : android.content.BroadcastReceiver() {
+    override fun onReceive(context: android.content.Context, intent: Intent) {
+      runWidgetAction("pause")
+    }
   }
 
   override fun onDestroy() {
+    try { activity.unregisterReceiver(noisy) } catch (_: IllegalArgumentException) {}
     if (current?.get() === this) current = null
     FoYuWidgets.refresh(activity)
     super.onDestroy()
@@ -115,6 +107,8 @@ class MediaSessionPlugin(private val activity: Activity) : Plugin(activity) {
       args.accent,
       args.positionMs,
       args.durationMs,
+      args.liked,
+      args.shuffle,
     )
     invoke.resolve()
   }
@@ -154,134 +148,12 @@ class MediaSessionPlugin(private val activity: Activity) : Plugin(activity) {
     }.start()
   }
 
-  /** Muestra el selector nativo de cuentas de Google. */
-  @Command
-  fun googleSignIn(invoke: Invoke) {
-    val args = invoke.parseArgs(GoogleSignInArgs::class.java)
-    val option = GetSignInWithGoogleOption.Builder(args.clientId)
-      .setNonce(args.nonce)
-      .build()
-    val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
-
-    CredentialManager.create(activity).getCredentialAsync(
-      activity,
-      request,
-      null,
-      ContextCompat.getMainExecutor(activity),
-      object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
-        override fun onResult(result: GetCredentialResponse) {
-          val credential = result.credential
-          if (
-            credential is CustomCredential &&
-            credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-          ) {
-            val idToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
-            invoke.resolve(JSObject().put("idToken", idToken))
-          } else {
-            invoke.reject("google_invalid_credential")
-          }
-        }
-
-        override fun onError(e: GetCredentialException) {
-          invoke.reject(
-            if (e is GetCredentialCancellationException) "google_cancelled"
-            else "google_unavailable",
-          )
-        }
-      },
-    )
-  }
-
-  /** Olvida la cuenta elegida al cerrar sesión. */
-  @Command
-  fun clearGoogleCredential(invoke: Invoke) {
-    CredentialManager.create(activity).clearCredentialStateAsync(
-      ClearCredentialStateRequest(),
-      null,
-      ContextCompat.getMainExecutor(activity),
-      object : CredentialManagerCallback<Void?, ClearCredentialException> {
-        override fun onResult(result: Void?) = invoke.resolve()
-        override fun onError(e: ClearCredentialException) = invoke.resolve()
-      },
-    )
-  }
-
-  /** Pide permiso de solo lectura. El token dura poco y nunca se guarda. */
-  @Command
-  fun youtubeAccessToken(invoke: Invoke) {
-    val args = invoke.parseArgs(YoutubeAccessArgs::class.java)
-    val builder = AuthorizationRequest.builder()
-      .setRequestedScopes(listOf(Scope(YOUTUBE_READONLY_SCOPE)))
-    if (args.email.isNotBlank()) {
-      builder.setAccount(Account(args.email, "com.google"))
-    }
-
-    Identity.getAuthorizationClient(activity)
-      .authorize(builder.build())
-      .addOnSuccessListener { result ->
-        val pendingIntent = result.pendingIntent
-        when {
-          !result.hasResolution() -> resolveYoutubeToken(invoke, result)
-          !args.interactive || pendingIntent == null -> invoke.reject("youtube_consent_required")
-          else -> startIntentSenderForResult(
-            invoke,
-            IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
-            "onYoutubeAuthorized",
-          )
-        }
-      }
-      .addOnFailureListener { invoke.reject("youtube_authorization_failed") }
-  }
-
-  @ActivityCallback
-  fun onYoutubeAuthorized(invoke: Invoke, result: ActivityResult) {
-    if (result.resultCode != Activity.RESULT_OK) {
-      invoke.reject("youtube_cancelled")
-      return
-    }
-    try {
-      resolveYoutubeToken(
-        invoke,
-        Identity.getAuthorizationClient(activity).getAuthorizationResultFromIntent(result.data),
-      )
-    } catch (_: Exception) {
-      invoke.reject("youtube_authorization_failed")
-    }
-  }
-
-  private fun resolveYoutubeToken(invoke: Invoke, result: AuthorizationResult) {
-    val token = result.accessToken
-    if (token.isNullOrEmpty()) {
-      invoke.reject("youtube_authorization_failed")
-    } else {
-      invoke.resolve(JSObject().put("accessToken", token))
-    }
-  }
-
-  /** Retira de la cuenta de Google el permiso concedido a la app. */
-  @Command
-  fun revokeYoutubeAccess(invoke: Invoke) {
-    val args = invoke.parseArgs(YoutubeAccessArgs::class.java)
-    if (args.email.isBlank()) {
-      invoke.reject("youtube_account_missing")
-      return
-    }
-    val request = RevokeAccessRequest.builder()
-      .setAccount(Account(args.email, "com.google"))
-      .setScopes(listOf(Scope(YOUTUBE_READONLY_SCOPE)))
-      .build()
-    Identity.getAuthorizationClient(activity)
-      .revokeAccess(request)
-      .addOnSuccessListener { invoke.resolve() }
-      .addOnFailureListener { invoke.reject("youtube_revoke_failed") }
-  }
-
   companion object {
     private var current: WeakReference<MediaSessionPlugin>? = null
 
     fun isRunning(): Boolean = current?.get() != null
 
-    private val ACTIONS = setOf("toggle", "play", "pause", "next", "previous", "rewind", "forward")
+    private val ACTIONS = setOf("toggle", "play", "pause", "next", "previous", "rewind", "forward", "like", "shuffle")
     private val SEEK = Regex("^seek:\\d{1,6}$")
 
     fun sendWidgetAction(action: String): Boolean {
@@ -350,5 +222,94 @@ class MediaSessionPlugin(private val activity: Activity) : Plugin(activity) {
     val manager = activity.getSystemService(android.net.ConnectivityManager::class.java)
     val connected = manager?.activeNetwork != null
     invoke.resolve(JSObject().put("unmetered", connected && manager?.isActiveNetworkMetered == false))
+  }
+
+  // Inicio de sesión en la página oficial del servicio (Spotify, Apple Music).
+  // El script de la página avisa navegando a https://foyu.capture/?d=...;
+  // cada aviso responde a una llamada de accountLogin (Rust comprueba y vuelve a llamar).
+  private var loginDialog: android.app.Dialog? = null
+  private var loginWeb: WebView? = null
+  private var loginPending: Invoke? = null
+  private var loginQueued: String? = null
+
+  private fun deliverLogin(data: String?) {
+    val pending = loginPending
+    if (pending == null) {
+      if (data != null) loginQueued = data
+      return
+    }
+    loginPending = null
+    if (data == null) pending.reject("account_cancelled") else pending.resolve(JSObject().put("data", withCookies(data)))
+  }
+
+  // YouTube: las cookies protegidas solo las ve la app, no la página.
+  private fun withCookies(data: String): String {
+    val json = try { org.json.JSONObject(data) } catch (e: Exception) { return data }
+    if (json.optString("kind") != "youtube") return data
+    json.put("cookies", android.webkit.CookieManager.getInstance().getCookie("https://music.youtube.com") ?: "")
+    return json.toString()
+  }
+
+  @Command
+  fun accountLogin(invoke: Invoke) {
+    val args = invoke.parseArgs(AccountLoginArgs::class.java)
+    activity.runOnUiThread {
+      loginPending?.reject("account_cancelled")
+      loginPending = invoke
+      loginQueued?.let { loginQueued = null; deliverLogin(it); return@runOnUiThread }
+      if (loginDialog != null) return@runOnUiThread
+      val web = WebView(activity)
+      web.settings.javaScriptEnabled = true
+      web.settings.domStorageEnabled = true
+      // Google rechaza las vistas web que se delatan ("; wv" y el encabezado con el
+      // nombre de la app); Spotify, con la versión de teléfono, manda a su app.
+      web.settings.userAgentString = if (args.url.contains("google.com")) {
+        web.settings.userAgentString.replace("; wv", "").replace(Regex("""\s?Version/\d+(\.\d+)*"""), "")
+      } else {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      }
+      if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+        androidx.webkit.WebSettingsCompat.setRequestedWithHeaderOriginAllowList(web.settings, emptySet())
+      }
+      android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+      if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        androidx.webkit.WebViewCompat.addDocumentStartJavaScript(web, args.script, setOf("*"))
+      }
+      web.webViewClient = object : android.webkit.WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean {
+          if (request.url.host != "foyu.capture") return false
+          deliverLogin(request.url.getQueryParameter("d"))
+          return true
+        }
+      }
+      val dialog = android.app.Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar)
+      dialog.setContentView(web)
+      dialog.setTitle(args.title)
+      dialog.setOnDismissListener {
+        loginDialog = null
+        loginWeb = null
+        loginQueued = null
+        web.destroy()
+        deliverLogin(null)
+      }
+      loginDialog = dialog
+      loginWeb = web
+      dialog.show()
+      web.loadUrl(args.url)
+    }
+  }
+
+  @Command
+  fun closeAccountLogin(invoke: Invoke) {
+    activity.runOnUiThread {
+      loginPending = null
+      loginDialog?.setOnDismissListener(null)
+      loginDialog?.dismiss()
+      loginWeb?.destroy()
+      loginWeb = null
+      loginDialog = null
+      loginQueued = null
+      invoke.resolve()
+    }
   }
 }

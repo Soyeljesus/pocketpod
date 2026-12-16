@@ -36,7 +36,7 @@ use tower_http::cors::CorsLayer;
 
 use super::importers::{external_url, import_url};
 use super::innertube::parse_playlist_id;
-use super::library::{export_csv, import_file, ExportRequest, ImportRequest};
+use super::library::{export_csv, import_file, match_collections, Collection, ExportRequest, ImportRequest};
 use super::{BridgeInfo, MusicEngine, OfflineTrack, ResolvedStream, Track};
 
 const SEARCH_TTL: Duration = Duration::from_secs(10 * 60);
@@ -310,6 +310,10 @@ fn prepare(
 
     // Si la carpeta no se puede crear, la app sigue funcionando sin descargas:
     // es mejor perder esa función que impedir reproducir música.
+    // Una versión de prueba dejó aquí una IA de karaoke (unos 100 MB): se borra.
+    if let Some(dir) = data_dir.as_ref() {
+        let _ = std::fs::remove_dir_all(dir.join("karaoke"));
+    }
     let offline = data_dir.and_then(|dir| match OfflineStore::open(dir.join("offline")) {
         Ok(store) => Some(Arc::new(store)),
         Err(err) => {
@@ -361,6 +365,10 @@ fn router(state: AppState) -> Router {
             "/library/import",
             post(import_library).layer(DefaultBodyLimit::max(MAX_LIBRARY_BYTES)),
         )
+        .route(
+            "/library/match",
+            post(match_library).layer(DefaultBodyLimit::max(MAX_LIBRARY_BYTES)),
+        )
         .route("/download/{video_id}", post(download))
         .route("/offline", get(list_offline))
         .route("/offline/{video_id}", get(offline_stream).delete(delete_offline))
@@ -381,6 +389,8 @@ async fn health(State(state): State<AppState>) -> Response {
 struct SearchParams {
     q: Option<String>,
     limit: Option<usize>,
+    /// "video" busca videos (ahí están las versiones instrumentales); por defecto, canciones.
+    kind: Option<String>,
     t: Option<String>,
 }
 
@@ -402,13 +412,23 @@ async fn search(
     }
 
     let limit = params.limit.unwrap_or(20).clamp(1, 30);
-    let key = format!("{}|{limit}", query.to_lowercase());
+    let videos = params.kind.as_deref() == Some("video");
+    let key = format!("{}|{limit}|{videos}", query.to_lowercase());
 
     if let Some(tracks) = state.cached_search(&key) {
         return Json(tracks).into_response();
     }
 
-    match state.engine.search(&query, limit).await {
+    let found = if videos {
+        state
+            .engine
+            .search_raw(&query, "EgWKAQIQAWoMEA4QChADEAQQCRAF")
+            .await
+            .map(|value| super::innertube::parse_search(&value, limit))
+    } else {
+        state.engine.search(&query, limit).await
+    };
+    match found {
         Ok(tracks) => {
             state.store_search(key, tracks.clone());
             Json(tracks).into_response()
@@ -640,6 +660,22 @@ async fn import_library(
         return error(StatusCode::UNAUTHORIZED, "Token inválido");
     }
     match import_file(&state.engine, request).await {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+/// Lo que se trajo de una cuenta (Spotify, Apple Music): se busca en YouTube Music.
+async fn match_library(
+    State(state): State<AppState>,
+    Query(params): Query<TokenParams>,
+    headers: HeaderMap,
+    Json(collections): Json<Vec<Collection>>,
+) -> Response {
+    if !state.authorized(&headers, params.t.as_deref()) {
+        return error(StatusCode::UNAUTHORIZED, "Token inválido");
+    }
+    match match_collections(&state.engine, collections).await {
         Ok(result) => Json(result).into_response(),
         Err(err) => error(StatusCode::BAD_REQUEST, err),
     }
@@ -1003,16 +1039,21 @@ async fn offline_stream(
         return error(StatusCode::NOT_FOUND, "Esa canción no está descargada");
     };
 
-    // El `<audio>` pide por `Range`; se lee solo esa ventana del archivo en vez
-    // de cargar la canción entera en memoria en cada petición.
     let path = store.path_of(&entry);
-    let total = match tokio::fs::metadata(&path).await {
+    if !matches!(tokio::fs::metadata(&path).await, Ok(meta) if meta.len() > 0) {
+        // Índice huérfano (archivo borrado desde fuera): se limpia.
+        let _ = store.remove(&video_id);
+        return error(StatusCode::NOT_FOUND, "El archivo descargado no existe");
+    }
+    serve_file(&path, &entry.mime_type, &headers).await
+}
+
+/// Sirve un archivo de audio local. El `<audio>` pide por `Range`; se lee solo esa
+/// ventana del archivo en vez de cargar la canción entera en memoria en cada petición.
+async fn serve_file(path: &std::path::Path, mime_type: &str, headers: &HeaderMap) -> Response {
+    let total = match tokio::fs::metadata(path).await {
         Ok(meta) if meta.len() > 0 => meta.len(),
-        _ => {
-            // Índice huérfano (archivo borrado desde fuera): se limpia.
-            let _ = store.remove(&video_id);
-            return error(StatusCode::NOT_FOUND, "El archivo descargado no existe");
-        }
+        _ => return error(StatusCode::NOT_FOUND, "El archivo no existe"),
     };
 
     let mut response = if let Some(raw) = headers
@@ -1023,7 +1064,7 @@ async fn offline_stream(
             return error(StatusCode::RANGE_NOT_SATISFIABLE, "Rango no válido");
         };
 
-        let bytes = match read_range(&path, start, end).await {
+        let bytes = match read_range(path, start, end).await {
             Ok(bytes) => bytes,
             Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
         };
@@ -1035,13 +1076,13 @@ async fn offline_stream(
         }
         response
     } else {
-        match tokio::fs::read(&path).await {
+        match tokio::fs::read(path).await {
             Ok(bytes) if !bytes.is_empty() => Response::new(Body::from(bytes)),
-            _ => return error(StatusCode::NOT_FOUND, "El archivo descargado no existe"),
+            _ => return error(StatusCode::NOT_FOUND, "El archivo no existe"),
         }
     };
 
-    if let Ok(value) = HeaderValue::from_str(&entry.mime_type) {
+    if let Ok(value) = HeaderValue::from_str(mime_type) {
         response.headers_mut().insert(header::CONTENT_TYPE, value);
     }
     response

@@ -2625,16 +2625,15 @@ dependencies = [
 
 [[package]]
 name = "pocketpod"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "getrandom 0.3.4",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
- "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",

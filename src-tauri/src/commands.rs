@@ -70,6 +70,10 @@ pub struct WidgetState {
     pub position_ms: u64,
     #[serde(default)]
     pub duration_ms: u64,
+    #[serde(default)]
+    pub liked: bool,
+    #[serde(default)]
+    pub shuffle: bool,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -83,68 +87,6 @@ pub fn widget_update(
     state: WidgetState,
 ) -> Result<(), String> {
     backend::update_widget(&handle, state)
-}
-
-/// En Windows abre Google en el navegador y devuelve solo el token de
-/// identidad, que Firebase usa para iniciar sesión.
-#[cfg(not(target_os = "android"))]
-#[tauri::command]
-pub async fn google_sign_in(
-    app: tauri::AppHandle,
-    client_id: String,
-    nonce: String,
-    client_secret: Option<String>,
-) -> Result<String, String> {
-    let tokens = crate::desktop_auth::authorize(
-        &app,
-        &client_id,
-        client_secret.as_deref().unwrap_or(""),
-        "openid email profile",
-        Some(&nonce),
-        None,
-    )
-    .await?;
-    tokens.id_token.ok_or_else(|| "google_invalid_credential".to_string())
-}
-
-#[cfg(not(target_os = "android"))]
-#[tauri::command(async)]
-pub fn google_clear_credential() {}
-
-/// El permiso de YouTube se pide aparte y el token se usa una vez: no llega
-/// al WebView ni se guarda.
-#[cfg(not(target_os = "android"))]
-#[tauri::command]
-pub async fn youtube_library_fetch(
-    app: tauri::AppHandle,
-    email: String,
-    interactive: bool,
-    client_id: Option<String>,
-    client_secret: Option<String>,
-) -> Result<crate::music::youtube_account::YoutubeLibrary, String> {
-    // Sin token guardado, actualizar en segundo plano pediría abrir el navegador.
-    if !interactive {
-        return Err("youtube_consent_required".to_string());
-    }
-    let tokens = crate::desktop_auth::authorize(
-        &app,
-        client_id.as_deref().unwrap_or(""),
-        client_secret.as_deref().unwrap_or(""),
-        "https://www.googleapis.com/auth/youtube.readonly",
-        None,
-        Some(&email),
-    )
-    .await
-    .map_err(|err| err.replace("google_", "youtube_"))?;
-    crate::music::youtube_account::fetch_library(&tokens.access_token).await
-}
-
-/// En Windows FoYu no guarda el permiso de YouTube, así que no hay nada que
-/// borrar del equipo. Se puede retirar del todo desde la cuenta de Google.
-#[cfg(not(target_os = "android"))]
-#[tauri::command(async)]
-pub fn youtube_disconnect(_email: String) -> Result<(), String> {
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -212,16 +154,6 @@ pub fn network_unmetered() -> bool {
 }
 
 #[cfg(target_os = "android")]
-#[tauri::command(async)]
-pub fn google_sign_in(
-    handle: State<'_, AndroidMediaHandle>,
-    client_id: String,
-    nonce: String,
-) -> Result<String, String> {
-    backend::google_sign_in(&handle, client_id, nonce)
-}
-
-#[cfg(target_os = "android")]
 #[tauri::command]
 pub async fn update_download(
     handle: State<'_, AndroidMediaHandle>,
@@ -253,39 +185,6 @@ pub fn update_install(_version: String) -> Result<String, String> {
     Err("update_not_supported".to_string())
 }
 
-#[cfg(target_os = "android")]
-#[tauri::command(async)]
-pub fn google_clear_credential(handle: State<'_, AndroidMediaHandle>) -> Result<(), String> {
-    backend::clear_google_credential(&handle)
-}
-
-/// El token de YouTube se queda en Rust: no llega al WebView ni se guarda.
-#[cfg(target_os = "android")]
-#[tauri::command]
-pub async fn youtube_library_fetch(
-    handle: State<'_, AndroidMediaHandle>,
-    email: String,
-    interactive: bool,
-) -> Result<crate::music::youtube_account::YoutubeLibrary, String> {
-    let handle = handle.inner().clone();
-    let token = tauri::async_runtime::spawn_blocking(move || {
-        backend::youtube_access_token(&handle, email, interactive)
-    })
-    .await
-    .map_err(|_| "youtube_authorization_failed".to_string())??;
-
-    crate::music::youtube_account::fetch_library(&token).await
-}
-
-#[cfg(target_os = "android")]
-#[tauri::command(async)]
-pub fn youtube_disconnect(
-    handle: State<'_, AndroidMediaHandle>,
-    email: String,
-) -> Result<(), String> {
-    backend::revoke_youtube_access(&handle, email)
-}
-
 // ---------------------------------------------------------------------------
 // Puente de música (PocketAll)
 // ---------------------------------------------------------------------------
@@ -295,4 +194,123 @@ pub fn youtube_disconnect(
 #[tauri::command]
 pub fn music_bridge_info(info: State<'_, crate::music::BridgeInfo>) -> crate::music::BridgeInfo {
     info.inner().clone()
+}
+
+// ---------------------------------------------------------------------------
+// Importar desde la cuenta de Spotify o Apple Music (como Mochy)
+// ---------------------------------------------------------------------------
+
+/// Abre la página oficial del servicio en una ventana aparte. Cuando la
+/// persona inicia sesión, la página avisa el permiso temporal; se comprueba
+/// y se devuelven sus listas. La ventana no tiene acceso a FoYu.
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub async fn account_login(
+    app: tauri::AppHandle,
+    service: String,
+) -> Result<crate::music::accounts::AccountLibrary, String> {
+    use crate::music::accounts;
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+    let (url, script) = accounts::login_page(&service).ok_or("Servicio no disponible")?;
+    if let Some(old) = app.get_webview_window("account-login") {
+        let _ = old.destroy();
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+    let captured = tx.clone();
+    let window = WebviewWindowBuilder::new(
+        &app,
+        "account-login",
+        WebviewUrl::External(url.parse().map_err(|_| "Dirección inválida")?),
+    )
+    .title(match service.as_str() {
+        "spotify" => "Iniciar sesión en Spotify",
+        "youtube" => "Iniciar sesión en YouTube Music",
+        _ => "Iniciar sesión en Apple Music",
+    })
+    .inner_size(460.0, 720.0)
+    .center()
+    .initialization_script(script)
+    .on_navigation(move |url| {
+        if url.host_str() != Some("foyu.capture") {
+            return true;
+        }
+        let data = url.query_pairs().find(|(key, _)| key == "d").map(|(_, value)| value.into_owned());
+        let _ = captured.send(data);
+        false
+    })
+    .build()
+    .map_err(|e| format!("No se pudo abrir la ventana: {e}"))?;
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let _ = tx.send(None);
+        }
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+    loop {
+        let message = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .map_err(|_| "Se acabó el tiempo para iniciar sesión".to_string())?;
+        let Some(Some(data)) = message else {
+            return Err("account_cancelled".to_string());
+        };
+        let Ok(mut auth) = serde_json::from_str::<accounts::Auth>(&data) else { continue };
+        if let accounts::Auth::Youtube { cookies } = &mut auth {
+            let url = "https://music.youtube.com/".parse().map_err(|_| "Dirección inválida")?;
+            *cookies = window
+                .cookies_for_url(url)
+                .unwrap_or_default()
+                .iter()
+                .map(|c| format!("{}={}", c.name(), c.value()))
+                .collect::<Vec<_>>()
+                .join("; ");
+        }
+        // La página usa también un permiso anónimo: solo sirve el de la cuenta.
+        if accounts::verify(&auth).await {
+            accounts::remember(auth);
+            let _ = window.destroy();
+            return accounts::lists().await;
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub async fn account_login(
+    handle: State<'_, AndroidMediaHandle>,
+    service: String,
+) -> Result<crate::music::accounts::AccountLibrary, String> {
+    use crate::music::accounts;
+    let (url, script) = accounts::login_page(&service).ok_or("Servicio no disponible")?;
+    let title = match service.as_str() {
+        "spotify" => "Iniciar sesión en Spotify",
+        "youtube" => "Iniciar sesión en YouTube Music",
+        _ => "Iniciar sesión en Apple Music",
+    };
+    let handle = handle.inner().clone();
+    loop {
+        let worker = handle.clone();
+        let data = tauri::async_runtime::spawn_blocking(move || backend::account_capture(&worker, url, script, title))
+            .await
+            .map_err(|_| "account_cancelled".to_string())?
+            .map_err(|_| "account_cancelled".to_string())?;
+        let Ok(auth) = serde_json::from_str::<accounts::Auth>(&data) else { continue };
+        // La página usa también un permiso anónimo: solo sirve el de la cuenta.
+        if accounts::verify(&auth).await {
+            accounts::remember(auth);
+            let worker = handle.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || backend::close_account_login(&worker)).await;
+            return accounts::lists().await;
+        }
+    }
+}
+
+/// Canciones de las listas elegidas (sin el permiso: este se queda en Rust).
+#[tauri::command]
+pub async fn account_collections(
+    ids: Vec<String>,
+    names: Vec<String>,
+) -> Result<Vec<crate::music::library::Collection>, String> {
+    crate::music::accounts::collections(ids, names).await
 }

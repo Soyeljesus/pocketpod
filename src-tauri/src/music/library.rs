@@ -76,24 +76,29 @@ pub struct ImportResult {
     pub skipped: usize,
 }
 
-#[derive(Debug, Default, Clone)]
-struct Row {
-    title: String,
-    artist: String,
-    album: String,
-    duration_sec: f64,
-    video_id: String,
-    thumbnail: String,
+/// Canción por importar. Sin `video_id` se busca en YouTube Music.
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Row {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_sec: f64,
+    pub video_id: String,
+    pub thumbnail: String,
 }
 
-#[derive(Debug, Default)]
-struct Collection {
-    id: String,
-    name: String,
-    kind: String,
-    source: String,
-    source_link: Option<String>,
-    rows: Vec<Row>,
+/// Me gusta (`kind` = "likes") o una playlist por importar.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Collection {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    pub source_link: Option<String>,
+    #[serde(rename = "tracks")]
+    pub rows: Vec<Row>,
 }
 
 pub fn export_csv(request: &ExportRequest) -> String {
@@ -201,7 +206,14 @@ pub async fn import_file(
     request: ImportRequest,
 ) -> Result<ImportResult, String> {
     let collections = parse_file(&request.file_name, &request.content)?;
+    match_collections(engine, collections).await
+}
 
+/// Busca en YouTube Music las canciones que no traen videoId y arma el resultado.
+pub async fn match_collections(
+    engine: &Arc<dyn MusicEngine>,
+    collections: Vec<Collection>,
+) -> Result<ImportResult, String> {
     let mut wanted: Vec<ExternalTrack> = Vec::new();
     let mut seen = HashMap::new();
     for row in collections.iter().flat_map(|collection| &collection.rows) {

@@ -1,6 +1,6 @@
 [package]
 name = "pocketpod"
-version = "0.5.7"
+version = "0.5.8"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -29,12 +29,10 @@ base64 = "0.23.1"
 # Puente local de música (PocketAll): HTTP en 127.0.0.1 + InnerTube.
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "fs", "io-util"] }
+ring = "0.17" # ya viene con rustls; firma SAPISIDHASH (SHA-1) de YouTube
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 tower-http = { version = "0.6", features = ["cors"] }
 async-trait = "0.1"
-# Inicio de sesión con Google en Windows (PKCE).
-sha2 = "0.10"
-getrandom = "0.3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = ["Foundation", "Foundation_Collections", "Media", "Media_Control", "Storage_Streams", "System", "Data_Xml_Dom"] }

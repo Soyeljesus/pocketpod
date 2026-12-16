@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { CloudProfile, CloudUser } from "../services/cloudStore";
+import { useCallback, useState } from "react";
 
 const PROFILE_KEY = "foyu.profile";
 const PHOTO_SIZE = 256;
-const PUSH_DELAY_MS = 1500;
 
-export interface LocalProfile extends CloudProfile {}
+export interface LocalProfile {
+  name: string;
+  photo: string;
+  updatedAt: number;
+}
 
 const EMPTY: LocalProfile = { name: "", photo: "", updatedAt: 0 };
 
@@ -74,9 +76,9 @@ async function compressPhoto(file: File): Promise<string> {
 }
 
 export interface UseProfileResult {
-  /** Nombre que se muestra: el elegido o, si no hay, el de la cuenta. */
+  /** Nombre que se muestra. */
   displayName: string;
-  /** Foto que se muestra: la elegida o, si no hay, la de la cuenta. */
+  /** Foto que se muestra. */
   displayPhoto: string | null;
   name: string;
   hasCustomPhoto: boolean;
@@ -87,58 +89,11 @@ export interface UseProfileResult {
   clearPhoto: () => void;
 }
 
-const loadStore = () => import("../services/cloudStore");
-
-/**
- * Perfil de la persona: nombre y foto. Sin cuenta se queda en el
- * dispositivo; con cuenta se copia a la nube para verlo en el teléfono y
- * en el PC. Gana el cambio más reciente.
- */
-export function useProfile(user: CloudUser | null): UseProfileResult {
+/** Perfil de la persona: nombre y foto, guardados solo en este dispositivo. */
+export function useProfile(): UseProfileResult {
   const [profile, setProfile] = useState<LocalProfile>(readLocal);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const pending = useRef(false);
-  const latest = useRef(profile);
-
-  useEffect(() => {
-    latest.current = profile;
-  });
-
-  // Al entrar con la cuenta se trae el perfil de la nube.
-  useEffect(() => {
-    if (!user) return;
-    let active = true;
-    void loadStore()
-      .then((store) => store.readProfile(user.uid))
-      .then((remote) => {
-        if (!active) return;
-        const local = latest.current;
-        if (remote && remote.updatedAt > local.updatedAt) {
-          setProfile(remote);
-          writeLocal(remote);
-        } else if (local.updatedAt > (remote?.updatedAt ?? 0)) {
-          pending.current = true;
-          setProfile({ ...local });
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [user]);
-
-  // Los cambios se suben a la nube poco después de hacerlos.
-  useEffect(() => {
-    if (!user || !pending.current) return;
-    const timer = window.setTimeout(() => {
-      pending.current = false;
-      void loadStore()
-        .then((store) => store.writeProfile(user.uid, latest.current))
-        .catch(() => setError("No se pudo guardar el perfil en la nube."));
-    }, PUSH_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [profile, user]);
 
   const commit = useCallback((next: Partial<LocalProfile>) => {
     setProfile((current) => {
@@ -146,7 +101,6 @@ export function useProfile(user: CloudUser | null): UseProfileResult {
       writeLocal(updated);
       return updated;
     });
-    pending.current = true;
     setError(null);
   }, []);
 
@@ -173,8 +127,8 @@ export function useProfile(user: CloudUser | null): UseProfileResult {
   const clearPhoto = useCallback(() => commit({ photo: "" }), [commit]);
 
   return {
-    displayName: profile.name.trim() || user?.name || "",
-    displayPhoto: profile.photo || user?.photoUrl || null,
+    displayName: profile.name.trim(),
+    displayPhoto: profile.photo || null,
     name: profile.name,
     hasCustomPhoto: Boolean(profile.photo),
     error,

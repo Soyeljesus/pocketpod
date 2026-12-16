@@ -67,6 +67,8 @@ export interface WidgetState {
   accent: string;
   positionMs: number;
   durationMs: number;
+  liked: boolean;
+  shuffle: boolean;
 }
 
 /** Actualiza los widgets de la pantalla de inicio de Android. */

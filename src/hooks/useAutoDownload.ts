@@ -39,7 +39,7 @@ function connection(): NetworkInformation | undefined {
  * Wi-Fi sin límite de datos. En Android lo dice el sistema (la vista web solo
  * responde "unknown"); si no contesta, no se descarga. En PC basta con que no sea móvil.
  */
-async function checkUnmetered(): Promise<boolean> {
+export async function checkUnmetered(): Promise<boolean> {
   if (!navigator.onLine) return false;
   if (!IS_ANDROID) return connection()?.type !== "cellular";
   try {

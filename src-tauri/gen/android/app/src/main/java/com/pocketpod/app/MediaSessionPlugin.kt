@@ -263,11 +263,13 @@ class MediaSessionPlugin(private val activity: Activity) : Plugin(activity) {
       web.settings.domStorageEnabled = true
       // Google rechaza las vistas web que se delatan ("; wv" y el encabezado con el
       // nombre de la app); Spotify, con la versión de teléfono, manda a su app.
-      web.settings.userAgentString = if (args.url.contains("google.com")) {
-        web.settings.userAgentString.replace("; wv", "").replace(Regex("""\s?Version/\d+(\.\d+)*"""), "")
-      } else {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-      }
+      val mobileUa = web.settings.userAgentString.replace("; wv", "").replace(Regex("""\s?Version/\d+(\.\d+)*"""), "")
+      val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      // Se inicia sesión como navegador de teléfono (Google rechaza uno de PC dentro de
+      // un teléfono, también con "Continuar con Google" de Spotify). Ya con la sesión,
+      // Spotify se abre como PC: su versión de teléfono no muestra el reproductor.
+      web.settings.userAgentString = mobileUa
+      val spotify = args.url.contains("spotify.com")
       if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
         androidx.webkit.WebSettingsCompat.setRequestedWithHeaderOriginAllowList(web.settings, emptySet())
       }
@@ -277,9 +279,19 @@ class MediaSessionPlugin(private val activity: Activity) : Plugin(activity) {
       }
       web.webViewClient = object : android.webkit.WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean {
-          if (request.url.host != "foyu.capture") return false
-          deliverLogin(request.url.getQueryParameter("d"))
-          return true
+          if (request.url.host == "foyu.capture") {
+            deliverLogin(request.url.getQueryParameter("d"))
+            return true
+          }
+          return false
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+          val signedIn = android.webkit.CookieManager.getInstance().getCookie("https://open.spotify.com")?.contains("sp_dc=") == true
+          if (spotify && signedIn && view.settings.userAgentString != desktopUa) {
+            view.settings.userAgentString = desktopUa
+            view.loadUrl("https://open.spotify.com/collection/tracks")
+          }
         }
       }
       val dialog = android.app.Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar)

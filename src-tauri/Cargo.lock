@@ -2625,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "pocketpod"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "async-trait",
  "axum",
